@@ -1,0 +1,11 @@
+# Query exports and reports may contain customer data
+*.csv
+*.xlsx
+*.docx
+*.zip
+*.png
+*.log
+.env
+__pycache__/
+.venv/
+.DS_Store

@@ -1,0 +1,35 @@
+<!--
+  Policy fragment "rate-limits": one default limit, plus exceptions per API or operation.
+  Limits are calls per 60 seconds, per caller. Edit only the block marked EDIT HERE.
+  Use the API and operation IDs shown in the logs (ApiId, OperationId), not the display names.
+-->
+<fragment>
+    <!-- Find the limit for this call. Result: "limit|rule", for example "60|orders-api/list-orders". -->
+    <set-variable name="rl-match" value="@{
+        // ===== EDIT HERE =====
+        var defaultLimit = 20;
+        var limits = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) {
+            { "orders-api/list-orders", 60 },   // one operation
+            { "orders-api", 30 },               // all other operations of this API, together
+            { "chat-api/chat-completions", 100 },
+            { "status-api/get-status", 0 }      // 0 = no limit
+        };
+        // =====================
+        var api = context.Api?.Id ?? "unknown";
+        var operation = api + "/" + (context.Operation?.Id ?? "unknown");
+        if (limits.ContainsKey(operation)) { return limits[operation] + "|" + operation; }
+        if (limits.ContainsKey(api)) { return limits[api] + "|" + api; }
+        return defaultLimit + "|" + api;
+    }" />
+    <set-variable name="rl-limit" value="@(int.Parse(((string)context.Variables["rl-match"]).Split('|')[0]))" />
+    <choose>
+        <when condition="@((int)context.Variables["rl-limit"] > 0)">
+            <!-- Each caller has its own counter per rule. Calls without a subscription share one counter per rule. -->
+            <rate-limit-by-key calls="@((int)context.Variables["rl-limit"])"
+                renewal-period="60"
+                counter-key="@((context.Subscription?.Id ?? "no-subscription") + "|" + ((string)context.Variables["rl-match"]).Split('|')[1])"
+                remaining-calls-header-name="X-RateLimit-Remaining"
+                total-calls-header-name="X-RateLimit-Limit" />
+        </when>
+    </choose>
+</fragment>

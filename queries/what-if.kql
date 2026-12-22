@@ -1,0 +1,43 @@
+// What if? Estimates which past calls your proposed limits would have blocked.
+// Read-only. Run it in the Log Analytics workspace that receives your APIM gateway logs.
+// ===== EDIT HERE =====
+let apimName = "my-apim-name";      // one APIM instance at a time
+let lookback = 30d;
+let defaultLimit = 20;              // calls per minute, per caller
+let limits = datatable(Rule: string, Limit: int) [
+    "orders-api/list-orders", 60,   // one operation
+    "orders-api", 30,               // all other operations of this API, together
+    "chat-api/chat-completions", 100,
+    "status-api/get-status", 0      // 0 = no limit
+];
+// =====================
+ApiManagementGatewayLogs
+| where TimeGenerated > ago(lookback)
+| where _ResourceId endswith strcat("/service/", tolower(apimName))
+| where isnotempty(ApiId)
+// Calls with a missing or invalid key are rejected before the policy runs.
+| where LastErrorReason !in ("SubscriptionKeyNotFound", "SubscriptionKeyInvalid", "OperationNotFound")
+| extend ApiId = tolower(ApiId), Operation = tolower(strcat(ApiId, "/", OperationId)),
+         Caller = iff(isempty(ApimSubscriptionId), "no-subscription", ApimSubscriptionId)
+| lookup kind=leftouter (limits | project Operation = tolower(Rule), OperationLimit = Limit) on Operation
+| lookup kind=leftouter (limits | project ApiId = tolower(Rule), ApiLimit = Limit) on ApiId
+| extend Rule = iff(isnotnull(OperationLimit), Operation, ApiId),
+         Limit = coalesce(OperationLimit, ApiLimit, defaultLimit),
+         Source = case(isnotnull(OperationLimit), "Operation", isnotnull(ApiLimit), "API", "Default")
+// Calls already blocked by a rate limit are real demand, not failures.
+| summarize Calls = count(), Failed = countif(ResponseCode >= 400 and LastErrorReason != "RateLimitExceeded")
+    by Rule, Source, Limit, Caller, Minute = bin(TimeGenerated, 1m)
+| extend Blocked = iff(Limit > 0, max_of(Calls - Limit, 0), 0)
+| summarize TotalCalls = sum(Calls), FailedCalls = sum(Failed),
+            P99PerMinute = percentile(Calls, 99), PeakPerMinute = max(Calls),
+            BlockedCalls = sum(Blocked), MinutesOverLimit = countif(Blocked > 0)
+    by Rule, Source, Limit, Caller
+| extend BlockedPercent = round(100.0 * BlockedCalls / TotalCalls, 1),
+         FailedPercent = round(100.0 * FailedCalls / TotalCalls, 1)
+| extend Result = case(Limit == 0, "No limit",
+                       FailedPercent >= 50, "Fix errors first",
+                       BlockedCalls > 0, "Would block calls",
+                       "OK")
+| project Result, Rule, Source, Caller, Limit, PeakPerMinute, P99PerMinute, BlockedCalls, BlockedPercent,
+          MinutesOverLimit, TotalCalls, FailedPercent
+| order by BlockedCalls desc, TotalCalls desc
