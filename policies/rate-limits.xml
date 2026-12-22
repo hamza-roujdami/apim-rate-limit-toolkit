@@ -12,6 +12,7 @@
             { "orders-api/list-orders", 60 },   // one operation
             { "orders-api", 30 },               // all other operations of this API, together
             { "chat-api/chat-completions", 100 },
+            { "docs-mcp", 10 },                 // MCP server: every message counts, not only tool calls
             { "status-api/get-status", 0 }      // 0 = no limit
         };
         // =====================

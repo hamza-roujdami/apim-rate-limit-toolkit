@@ -102,4 +102,57 @@ ok = status == 200 and headers.get("X-RateLimit-Limit") == "20"
 failures += not ok
 print(f"{'PASS' if ok else 'FAIL'}  Caller works again after a minute: {status}, limit header {headers.get('X-RateLimit-Limit')}")
 
+
+
+def post(connection, path, caller, body):
+    headers = {
+        "Ocp-Apim-Subscription-Key": KEYS[caller],
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    connection.request("POST", f"/{path}", json.dumps(body), headers)
+    response = connection.getresponse()
+    return response.status, response.headers, response.read().decode()
+
+
+def check(ok, message):
+    global failures
+    failures += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  {message}", flush=True)
+
+
+# ---- MCP servers ----
+def tool_call(name, arguments):
+    return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+
+
+connection = connect()
+search = tool_call("microsoft_docs_search", {"query": "API Management rate limits"})
+codes = [post(connection, "docs-mcp/mcp", "app-b", search)[0] for _ in range(14)]
+check(codes.count(200) == 10 and codes.count(429) == 4, f"MCP server with its own limit of 10: {codes.count(200)} of 14 allowed")
+
+order = tool_call("get_order", {})
+codes = [post(connection, "orders-mcp/mcp", "app-b", order)[0] for _ in range(25)]
+check(codes.count(200) == 20, f"MCP server built from a REST API, default limit: {codes.count(200)} of 25 allowed")
+remaining = int(call("orders-api/get-order", "app-b")[1]["X-RateLimit-Remaining"])
+check(remaining == 9, f"Its tool calls also count for the REST API: {30 - 1 - remaining} of 20 counted")
+
+# ---- AI models ----
+question = {"model": "lab-model", "max_tokens": 400, "messages": [{"role": "user", "content": "Write 300 words about bridges."}]}
+for api, limit in (("model-api", 2000), ("assistant-api", 5000)):
+    used, lost, blocked = 0, 0, None
+    for _ in range(19):  # stay below the call limit of 20
+        try:
+            status, headers, body = post(connection, f"{api}/chat/completions", "app-b", question)
+        except OSError:  # slow model answer: its tokens still count, but we can't see how many
+            connection, lost = connect(), lost + 1
+            continue
+        if status != 200:
+            blocked = status, json.loads(body).get("message", "")
+            break
+        used += json.loads(body)["usage"]["total_tokens"]
+    # The call that crosses the limit is still answered, so usage ends slightly above it.
+    ok = blocked is not None and blocked[0] == 429 and "Token limit" in blocked[1] and limit - 450 * lost <= used <= limit + 450
+    check(ok, f"Token limit of {limit} on {api}: blocked after {used} tokens")
+
 sys.exit(1 if failures else 0)

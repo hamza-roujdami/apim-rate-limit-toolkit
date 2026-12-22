@@ -1,0 +1,23 @@
+<!--
+  Policy fragment "token-limits": limits AI tokens per minute, per caller.
+  Include it in each AI model API, not in All APIs. Use it together with the "rate-limits" fragment.
+  Works with OpenAI Chat Completions or Responses, and other formats listed in the README.
+-->
+<fragment>
+    <choose>
+        <!-- ===== EDIT HERE: copy this block for each model API that needs its own limit ===== -->
+        <when condition="@(string.Equals(context.Api.Id, "model-api", StringComparison.OrdinalIgnoreCase))">
+            <llm-token-limit tokens-per-minute="2000"
+                counter-key="@((context.Subscription?.Id ?? "no-subscription") + "|tokens|" + context.Api.Id)"
+                estimate-prompt-tokens="false"
+                remaining-tokens-header-name="X-TokenLimit-Remaining" />
+        </when>
+        <!-- ===== EDIT HERE: default for all other model APIs that include this fragment ===== -->
+        <otherwise>
+            <llm-token-limit tokens-per-minute="5000"
+                counter-key="@((context.Subscription?.Id ?? "no-subscription") + "|tokens|" + context.Api.Id)"
+                estimate-prompt-tokens="false"
+                remaining-tokens-header-name="X-TokenLimit-Remaining" />
+        </otherwise>
+    </choose>
+</fragment>

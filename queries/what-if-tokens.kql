@@ -1,0 +1,46 @@
+// What if? Shows which callers of your AI models would have gone over your proposed token limits.
+// Read-only. Run it BEFORE you apply token limits: blocked calls use no tokens, so they don't show here later.
+// Needs token logs: see "AI models" in the README. Prompts and answers are not needed and not read.
+// ===== EDIT HERE =====
+let apimName = "my-apim-name";      // one APIM instance at a time
+let lookback = 30d;
+let defaultLimit = 5000;            // tokens per minute, per caller
+let limits = datatable(ApiId: string, Limit: int) [
+    "model-api", 2000
+];
+// =====================
+let calls = ApiManagementGatewayLogs
+| where TimeGenerated > ago(lookback)
+| where _ResourceId endswith strcat("/service/", tolower(apimName))
+| project CorrelationId, ApiId = tolower(ApiId),
+          Caller = iff(isempty(ApimSubscriptionId), "no-subscription", ApimSubscriptionId);
+ApiManagementGatewayLlmLog
+| where TimeGenerated > ago(lookback)
+| where _ResourceId endswith strcat("/service/", tolower(apimName))
+// One call can have several log entries.
+| summarize Tokens = max(TotalTokens), Model = take_any(ModelName), TimeGenerated = min(TimeGenerated) by CorrelationId
+| where Tokens > 0
+| join kind=inner calls on CorrelationId
+| lookup kind=leftouter (limits | project ApiId = tolower(ApiId), ApiLimit = Limit) on ApiId
+| extend Limit = coalesce(ApiLimit, defaultLimit), Source = iff(isnotnull(ApiLimit), "API", "Default")
+| summarize Tokens = sum(Tokens), Calls = count(), LargestCall = max(Tokens), Models = make_set(Model, 5)
+    by ApiId, Source, Limit, Caller, Slot = bin(TimeGenerated, 10s)
+// Look at 60-second windows starting every 10 seconds, so a burst across two clock minutes isn't missed.
+| mv-expand Offset = range(0, 50, 10) to typeof(long)
+| summarize Tokens = sum(Tokens), Calls = sum(Calls), LargestCall = max(LargestCall), Models = make_set(Models, 5)
+    by ApiId, Source, Limit, Caller, Offset, Window = bin(Slot + Offset * 1s, 1m)
+| summarize TotalTokens = sum(Tokens), TotalCalls = sum(Calls), LargestCall = max(LargestCall),
+            P99 = percentile(Tokens, 99), Peak = max(Tokens),
+            Over = countif(Tokens > Limit), TokensOver = sumif(Tokens - Limit, Tokens > Limit), Models = make_set(Models, 5)
+    by ApiId, Source, Limit, Caller, Offset
+| summarize TotalTokens = max(TotalTokens), TotalCalls = max(TotalCalls), LargestCall = max(LargestCall),
+            P99PerMinute = max(P99), PeakPerMinute = max(Peak),
+            MinutesOverLimit = max(Over), TokensOverLimit = max(TokensOver), Models = make_set(Models, 5)
+    by ApiId, Source, Limit, Caller
+| extend TokensPerCall = TotalTokens / TotalCalls
+| extend Result = case(LargestCall > Limit, "Limit too low: one call can use it all",
+                       MinutesOverLimit > 0, "Would go over",
+                       "OK")
+| project Result, ApiId, Source, Caller, Limit, PeakPerMinute, P99PerMinute, MinutesOverLimit, TokensOverLimit,
+          TokensPerCall, LargestCall, TotalCalls, TotalTokens, Models
+| order by TokensOverLimit desc, TotalTokens desc

@@ -10,11 +10,12 @@ ApiManagementGatewayLogs
 | extend Caller = iff(isempty(ApimSubscriptionId), "no-subscription", ApimSubscriptionId)
 | summarize TotalCalls = count(),
             BlockedByRateLimit = countif(ResponseCode == 429 and LastErrorReason == "RateLimitExceeded"),
+            BlockedByTokenLimit = countif(ResponseCode == 429 and LastErrorReason == "OpenAITokenLimitExceeded"),
             BlockedByBackend = countif(BackendResponseCode == 429),
-            Other429 = countif(ResponseCode == 429 and LastErrorReason != "RateLimitExceeded" and (isnull(BackendResponseCode) or BackendResponseCode != 429)),
+            Other429 = countif(ResponseCode == 429 and LastErrorReason !in ("RateLimitExceeded", "OpenAITokenLimitExceeded") and (isnull(BackendResponseCode) or BackendResponseCode != 429)),
             Last429 = maxif(TimeGenerated, ResponseCode == 429 or BackendResponseCode == 429)
     by ApiId, OperationId, Caller
-| where BlockedByRateLimit + BlockedByBackend + Other429 > 0
-| extend BlockedPercent = round(100.0 * BlockedByRateLimit / TotalCalls, 1)
-| project ApiId, OperationId, Caller, BlockedByRateLimit, BlockedPercent, BlockedByBackend, Other429, TotalCalls, Last429
-| order by BlockedByRateLimit desc
+| where BlockedByRateLimit + BlockedByTokenLimit + BlockedByBackend + Other429 > 0
+| extend BlockedPercent = round(100.0 * (BlockedByRateLimit + BlockedByTokenLimit) / TotalCalls, 1)
+| project ApiId, OperationId, Caller, BlockedByRateLimit, BlockedByTokenLimit, BlockedPercent, BlockedByBackend, Other429, TotalCalls, Last429
+| order by BlockedByRateLimit + BlockedByTokenLimit desc

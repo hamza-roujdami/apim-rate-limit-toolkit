@@ -8,6 +8,7 @@ let limits = datatable(Rule: string, Limit: int) [
     "orders-api/list-orders", 60,   // one operation
     "orders-api", 30,               // all other operations of this API, together
     "chat-api/chat-completions", 100,
+    "docs-mcp", 10,                 // MCP server: every message counts, not only tool calls
     "status-api/get-status", 0      // 0 = no limit
 ];
 // =====================
@@ -24,13 +25,21 @@ ApiManagementGatewayLogs
 | extend Rule = iff(isnotnull(OperationLimit), Operation, ApiId),
          Limit = coalesce(OperationLimit, ApiLimit, defaultLimit),
          Source = case(isnotnull(OperationLimit), "Operation", isnotnull(ApiLimit), "API", "Default")
-// Calls already blocked by a rate limit are real demand, not failures.
-| summarize Calls = count(), Failed = countif(ResponseCode >= 400 and LastErrorReason != "RateLimitExceeded")
-    by Rule, Source, Limit, Caller, Minute = bin(TimeGenerated, 1m)
+// Calls already blocked by a rate or token limit are real demand, not failures.
+| summarize Calls = count(), Failed = countif(ResponseCode >= 400 and LastErrorReason !in ("RateLimitExceeded", "OpenAITokenLimitExceeded"))
+    by Rule, Source, Limit, Caller, Slot = bin(TimeGenerated, 10s)
+// Look at 60-second windows starting every 10 seconds, so a burst across two clock minutes isn't missed.
+| mv-expand Offset = range(0, 50, 10) to typeof(long)
+| summarize Calls = sum(Calls), Failed = sum(Failed)
+    by Rule, Source, Limit, Caller, Offset, Window = bin(Slot + Offset * 1s, 1m)
 | extend Blocked = iff(Limit > 0, max_of(Calls - Limit, 0), 0)
 | summarize TotalCalls = sum(Calls), FailedCalls = sum(Failed),
-            P99PerMinute = percentile(Calls, 99), PeakPerMinute = max(Calls),
-            BlockedCalls = sum(Blocked), MinutesOverLimit = countif(Blocked > 0)
+            P99 = percentile(Calls, 99), Peak = max(Calls),
+            Blocked = sum(Blocked), Over = countif(Blocked > 0)
+    by Rule, Source, Limit, Caller, Offset
+| summarize TotalCalls = max(TotalCalls), FailedCalls = max(FailedCalls),
+            P99PerMinute = max(P99), PeakPerMinute = max(Peak),
+            BlockedCalls = max(Blocked), MinutesOverLimit = max(Over)
     by Rule, Source, Limit, Caller
 | extend BlockedPercent = round(100.0 * BlockedCalls / TotalCalls, 1),
          FailedPercent = round(100.0 * FailedCalls / TotalCalls, 1)
