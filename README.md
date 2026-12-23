@@ -163,7 +163,7 @@ The order matters: APIM can only give each caller its own limit if it knows who 
 
 ```
 lab/
-├── infra/               creates everything in Azure
+├── infra/               creates everything in Azure: main.bicep, and one module per topic
 ├── policies/            who are you? is the prompt safe?
 ├── app/                 the external apps and the two agents
 ├── test.py              30 checks
@@ -275,9 +275,9 @@ By default, the logs don't say which Entra caller made a call. [`sign-in.xml`](l
 
 ### Run it
 
-You need the Azure CLI, Python 3, OpenSSL, and permission to create resources, **role assignments** and **Entra apps** in a **non-production** environment, with quota for the two models. A new APIM instance usually takes 30 minutes or more. **The lab costs money until you delete it.**
+You need the Azure CLI, Python 3, OpenSSL, and permission to create resources, **role assignments** and **Entra apps** in a **non-production** environment, with quota for the two models. **The lab costs money until you delete it.**
 
-> The parts of this lab are tested, but we built it in stages. Creating all of it at once in an empty resource group isn't tested yet.
+> We tested these steps from start to finish in an empty resource group, in December 2026. Creating the lab took 34 minutes.
 
 **1. Create the lab** in a new resource group:
 
@@ -314,6 +314,8 @@ for APP in entraAppId appBId; do
 done
 az group delete --subscription $SUB -n $RG
 ```
+
+Foundry also creates an Entra app for its agent, and it can stay behind. In **Entra > App registrations**, delete the one named `fdy-ratelimit-...-AgentIdentityBlueprint` if you no longer need it.
 
 To create the lab again soon after, use another resource group name. Azure keeps the names of deleted APIM and Foundry resources for a while.
 
