@@ -6,6 +6,8 @@
 *.png
 *.log
 .env
+*.pem
+*.pfx
 __pycache__/
 .venv/
 .DS_Store

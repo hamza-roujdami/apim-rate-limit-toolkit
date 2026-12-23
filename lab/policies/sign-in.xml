@@ -1,0 +1,51 @@
+<!--
+  LAB ONLY. Policy fragment "sign-in": who are you, and may you call this API?
+  For callers with a Microsoft Entra token. main.bicep fills in the words in CAPITALS.
+-->
+<fragment>
+    <!-- 1. Is the token real, from our tenant, and made for this APIM? If not: 401. -->
+    <validate-azure-ad-token tenant-id="TENANT_ID" failed-validation-httpcode="401" output-token-variable-name="token">
+        <audiences>
+            <audience>APP_ID</audience>
+            <audience>APP_URI</audience>
+        </audiences>
+    </validate-azure-ad-token>
+    <!-- 2. Who is it? The rate and token limits use this name to give each caller its own counter. -->
+    <set-variable name="rl-caller" value="@{
+        var callers = new Dictionary<string, string> {
+            { "app-b", "APP_B_ID" },
+            { "aca-agent", "ACA_AGENT_ID" },
+            { "foundry-agent", "FOUNDRY_AGENT_ID" },      // calls the MCP server
+            { "foundry-project", "FOUNDRY_PROJECT_ID" },  // calls the model for the Foundry agent
+            { "you", "YOUR_ID" }                          // for test.py
+        };
+        var id = ((Jwt)context.Variables["token"]).Claims.GetValueOrDefault("oid", "unknown");
+        return callers.FirstOrDefault(c => c.Value == id).Key ?? id;
+    }" />
+    <!-- Write the name to the gateway logs, for what-happened.kql. -->
+    <trace source="sign-in" severity="information">
+        <message>@((string)context.Variables["rl-caller"])</message>
+    </trace>
+    <!-- 3. May this caller use this API, and is the key its own? If not: 403.
+         Agents send no key. app-b must also send its own key, so a stolen key or token isn't enough. -->
+    <set-variable name="allowed" value="@{
+        var access = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase) {
+            { "model-api", new[] { "app-b", "aca-agent" } },
+            { "assistant-api", new[] { "foundry-project", "you" } },
+            { "orders-mcp", new[] { "app-b", "aca-agent", "foundry-agent" } },
+            { "orders-api", new[] { "app-b", "aca-agent", "foundry-agent" } },  // orders-mcp calls it with the same token
+            { "reports-api", new[] { "app-b", "aca-agent", "you" } },
+            { "docs-mcp", new[] { "app-b" } }
+        };
+        var caller = (string)context.Variables["rl-caller"];
+        var ownKey = caller == "app-b" ? "app-b" : null;
+        return context.Subscription?.Id == ownKey && access.ContainsKey(context.Api.Id) && access[context.Api.Id].Contains(caller);
+    }" />
+    <choose>
+        <when condition="@(!(bool)context.Variables["allowed"])">
+            <return-response>
+                <set-status code="403" reason="Caller not allowed on this API" />
+            </return-response>
+        </when>
+    </choose>
+</fragment>

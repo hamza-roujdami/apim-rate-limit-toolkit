@@ -1,6 +1,6 @@
 // LAB ONLY. Creates a small classic APIM instance with made-up APIs to test the toolkit.
 targetScope = 'resourceGroup'
-extension microsoftGraphV1 // creates the Entra app, see bicepconfig.json
+extension microsoftGraphV1 // creates the two Entra apps, see bicepconfig.json
 
 param location string = resourceGroup().location
 param publisherEmail string = 'lab@example.com'
@@ -48,12 +48,10 @@ output apimName string = apim.name
 output workspaceId string = logs.properties.customerId
 
 // ---- Toolkit under test: the shipped fragment, included with one line at All APIs scope ----
-param includeRateLimits bool = true
-
 resource fragment 'Microsoft.ApiManagement/service/policyFragments@2024-05-01' = {
   parent: apim
   name: 'rate-limits'
-  properties: { format: 'rawxml', value: loadTextContent('../policies/rate-limits.xml') }
+  properties: { format: 'rawxml', value: loadTextContent('../../policies/rate-limits.xml') }
 }
 
 resource globalPolicy 'Microsoft.ApiManagement/service/policies@2024-05-01' = {
@@ -61,7 +59,7 @@ resource globalPolicy 'Microsoft.ApiManagement/service/policies@2024-05-01' = {
   name: 'policy'
   properties: {
     format: 'rawxml'
-    value: '<policies><inbound>${includeRateLimits ? '<include-fragment fragment-id="rate-limits" />' : ''}</inbound><backend><forward-request /></backend><outbound /><on-error /></policies>'
+    value: '<policies><inbound><include-fragment fragment-id="rate-limits" /></inbound><backend><forward-request /></backend><outbound /><on-error /></policies>'
   }
   dependsOn: [ fragment ]
 }
@@ -76,7 +74,7 @@ var apis = [
   { id: 'nobase-api', operations: [ 'get-item' ], key: true, base: false, status: 200 } // missing <base />: skips All APIs policy
   { id: 'busy-backend', operations: [ 'get-item' ], key: false, base: false, status: 429 } // plays an overloaded backend
 ]
-// Made-up answers for the two APIs that the agents use.
+// Made-up answers, so the agents have something to read.
 var answers = {
   'orders-api': '{"orderId":"ORD-1001","status":"shipped","trackingCode":"TRK-7731"}'
   'reports-api': '{"report":"daily-orders","orders":42,"late":3}'
@@ -155,7 +153,7 @@ resource modelAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 resource tokenFragment 'Microsoft.ApiManagement/service/policyFragments@2024-05-01' = {
   parent: apim
   name: 'token-limits'
-  properties: { format: 'rawxml', value: loadTextContent('../policies/token-limits.xml') }
+  properties: { format: 'rawxml', value: loadTextContent('../../policies/token-limits.xml') }
 }
 
 var modelApis = [ 'model-api', 'assistant-api' ] // own token limit, default token limit
@@ -180,10 +178,39 @@ resource modelPolicy 'Microsoft.ApiManagement/service/apis/policies@2024-05-01' 
   name: 'policy'
   properties: {
     format: 'rawxml'
-    value: '<policies><inbound><base /><include-fragment fragment-id="token-limits" />${dropKey}<authentication-managed-identity resource="https://cognitiveservices.azure.com" /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+    value: '<policies><inbound><base /><include-fragment fragment-id="token-limits" /><include-fragment fragment-id="content-safety" />${dropKey}<authentication-managed-identity resource="https://cognitiveservices.azure.com" /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
   }
-  dependsOn: [ tokenFragment ]
+  dependsOn: [ tokenFragment, safetyFragment ]
 }]
+
+// Content Safety is part of the same Foundry resource. APIM calls it with its managed identity (Cognitive Services User).
+resource safetyBackend 'Microsoft.ApiManagement/service/backends@2025-09-01-preview' = {
+  parent: apim
+  name: 'content-safety'
+  properties: {
+    url: foundry.properties.endpoint
+    protocol: 'http'
+    #disable-next-line BCP037
+    credentials: { managedIdentity: { resource: 'https://cognitiveservices.azure.com' } }
+  }
+}
+
+resource safetyAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: foundry
+  name: guid(foundry.id, apim.id, 'content-safety')
+  properties: {
+    principalId: apim.identity.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'a97b65f3-24c7-4388-baec-2e87135dc908')
+  }
+}
+
+resource safetyFragment 'Microsoft.ApiManagement/service/policyFragments@2024-05-01' = {
+  parent: apim
+  name: 'content-safety'
+  properties: { format: 'rawxml', value: loadTextContent('../policies/content-safety.xml') }
+  dependsOn: [ safetyBackend ]
+}
 
 // Log token counts only. Prompts and answers are not logged.
 resource monitorLogger 'Microsoft.ApiManagement/service/loggers@2024-05-01' = {
@@ -244,30 +271,97 @@ resource docsMcpPolicy 'Microsoft.ApiManagement/service/apis/policies@2025-09-01
   name: 'policy'
   properties: {
     format: 'rawxml'
-    value: '<policies><inbound><base />${dropKey}</inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+    value: '<policies><inbound><base />${dropKey}<set-header name="Authorization" exists-action="delete" /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
   }
 }
 
-// ---- Who are you? 1. External apps that can't use Entra: one subscription key per app ----
-// Their keys only open the APIs in this product. assistant-api isn't one of them.
-var externalApis = [ 'orders-api', 'Chat-API', 'reports-api', 'nobase-api', 'partner-api', 'model-api', 'orders-mcp', 'docs-mcp' ]
+// ---- Who are you? 1. External apps ----
+// app-a can only send a key. app-b sends its key and a Microsoft Entra token, which is what Microsoft recommends.
+// Each key only opens the APIs in its own product.
+var externalApps = [
+  { name: 'app-a', product: 'external-apps', title: 'External apps: key only', apis: [ 'orders-api', 'reports-api', 'Chat-API', 'nobase-api', 'partner-api' ] }
+  { name: 'app-b', product: 'external-apps-entra', title: 'External apps: key and Entra token', apis: [ 'orders-api', 'reports-api', 'model-api', 'orders-mcp', 'docs-mcp' ] }
+]
+var externalLinks = flatten(map(externalApps, a => map(a.apis, id => { product: a.product, api: id })))
 
-resource externalProduct 'Microsoft.ApiManagement/service/products@2024-05-01' = {
+resource externalProduct 'Microsoft.ApiManagement/service/products@2024-05-01' = [for a in externalApps: {
   parent: apim
-  name: 'external-apps'
-  properties: { displayName: 'External apps', description: 'Sign in with a subscription key.', subscriptionRequired: true, approvalRequired: true, state: 'published' }
-}
-
-resource externalLinks 'Microsoft.ApiManagement/service/products/apis@2024-05-01' = [for id in externalApis: {
-  parent: externalProduct
-  name: id
-  dependsOn: [ api, partnerApi, modelApi, ordersMcp, docsMcp ]
+  name: a.product
+  properties: { displayName: a.title, subscriptionRequired: true, approvalRequired: true, state: 'published' }
 }]
 
-resource callers 'Microsoft.ApiManagement/service/subscriptions@2024-05-01' = [for c in [ 'app-a', 'app-b' ]: {
+resource externalProductApi 'Microsoft.ApiManagement/service/products/apis@2024-05-01' = [for l in externalLinks: {
+  name: '${apim.name}/${l.product}/${l.api}'
+  dependsOn: [ externalProduct, externalEntraPolicy, api, partnerApi, modelApi, ordersMcp, docsMcp ]
+}]
+
+resource callers 'Microsoft.ApiManagement/service/subscriptions@2024-05-01' = [for (a, i) in externalApps: {
   parent: apim
-  name: c
-  properties: { displayName: c, scope: externalProduct.id, state: 'active' }
+  name: a.name
+  properties: { displayName: a.name, scope: externalProduct[i].id, state: 'active' }
+  dependsOn: [ externalEntraPolicy ]
+}]
+
+resource externalEntraPolicy 'Microsoft.ApiManagement/service/products/policies@2024-05-01' = {
+  parent: externalProduct[1]
+  name: 'policy'
+  properties: { format: 'rawxml', value: signInPolicy }
+  dependsOn: [ signInFragment ]
+}
+
+// app-b in Microsoft Entra. It trusts the managed identity below, so the running app stores no password or certificate.
+// test.py also signs in as app-b, from your computer, with a certificate that is valid for one day.
+resource appB 'Microsoft.Graph/applications@v1.0' = {
+  uniqueName: 'apim-ratelimit-app-b-${suffix}'
+  displayName: 'APIM rate limit lab: app-b (${suffix})'
+  signInAudience: 'AzureADMyOrg'
+}
+
+resource appBTrust 'Microsoft.Graph/applications/federatedIdentityCredentials@v1.0' = {
+  name: '${appB.uniqueName}/container-app'
+  issuer: '${environment().authentication.loginEndpoint}${tenant().tenantId}/v2.0'
+  subject: appBIdentity.properties.principalId
+  audiences: [ 'api://AzureADTokenExchange' ]
+}
+
+resource appBPrincipal 'Microsoft.Graph/servicePrincipals@v1.0' = { appId: appB.appId }
+
+resource appBIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-ratelimit-app-b-${suffix}'
+  location: location
+}
+
+// Both apps run on Container Apps, but they play apps that live outside Azure.
+resource externalContainer 'Microsoft.App/containerApps@2024-03-01' = [for (a, i) in externalApps: {
+  name: 'ca-${a.name}'
+  location: location
+  identity: a.name == 'app-b' ? { type: 'UserAssigned', userAssignedIdentities: { '${appBIdentity.id}': {} } } : { type: 'None' }
+  properties: {
+    managedEnvironmentId: agentEnv.id
+    configuration: { secrets: [ { name: 'apim-key', value: callers[i].listSecrets().primaryKey } ] }
+    template: {
+      containers: [
+        {
+          name: 'app'
+          image: 'docker.io/library/python:3.13-slim'
+          command: [ 'sh', '-c', '${a.name == 'app-b' ? 'pip install -q --no-cache-dir --root-user-action=ignore azure-identity && ' : ''}echo "$APP_CODE" | base64 -d > /tmp/app.py && exec python -u /tmp/app.py' ]
+          resources: { cpu: json('0.25'), memory: '0.5Gi' }
+          env: concat([
+            { name: 'APP_CODE', value: loadFileAsBase64('../app/external_app.py') }
+            { name: 'APIM_URL', value: apim.properties.gatewayUrl }
+            { name: 'APIM_KEY', secretRef: 'apim-key' }
+            { name: 'INTERVAL_SECONDS', value: '300' }
+          ], a.name == 'app-b' ? [
+            { name: 'ENTRA_APP_ID', value: appB.appId }
+            { name: 'TENANT_ID', value: tenant().tenantId }
+            { name: 'IDENTITY_CLIENT_ID', value: appBIdentity.properties.clientId }
+            { name: 'TOKEN_AUDIENCE', value: tokenAudience }
+          ] : [])
+        }
+      ]
+      scale: { minReplicas: 1, maxReplicas: 1 }
+    }
+  }
 }]
 
 // ---- Who are you? 2. Agents: a Microsoft Entra token made for this APIM, no keys ----
@@ -304,44 +398,42 @@ resource gatewayPrincipal 'Microsoft.Graph/servicePrincipals@v1.0' = { appId: ga
 
 var agentApis = [ 'model-api', 'assistant-api', 'orders-mcp', 'orders-api', 'reports-api' ]
 
-// Who may call what. orders-api is here because orders-mcp calls it with the agent's token.
-var acaAgent = agentApp.identity.principalId
-var access = {
-  'model-api': [ acaAgent ]
-  'reports-api': [ acaAgent, userObjectId ]
-  'orders-mcp': [ acaAgent, foundryAgentId ]
-  'orders-api': [ acaAgent, foundryAgentId ]
-  'assistant-api': [ project.identity.principalId, userObjectId ] // Foundry calls models with the project's identity
-}
-var accessList = join(map(items(access), a => '{ "${a.key}", "${join(filter(a.value, id => !empty(id)), ',')}" }'), ',\n            ')
-
+// The list of who may call what is in sign-in.xml. Here we only fill in the IDs.
 resource signInFragment 'Microsoft.ApiManagement/service/policyFragments@2024-05-01' = {
   parent: apim
   name: 'sign-in'
   properties: {
     format: 'rawxml'
     value: reduce(
-      items({ TENANT_ID: tenant().tenantId, APP_ID: gatewayApp.appId, APP_URI: tokenAudience, ACCESS_LIST: accessList }),
-      loadTextContent('sign-in.xml'),
+      items({
+        TENANT_ID: tenant().tenantId
+        APP_ID: gatewayApp.appId
+        APP_URI: tokenAudience
+        APP_B_ID: appBPrincipal.id
+        ACA_AGENT_ID: agentApp.identity.principalId
+        FOUNDRY_AGENT_ID: foundryAgentId
+        FOUNDRY_PROJECT_ID: project.identity.principalId
+        YOUR_ID: userObjectId
+      }),
+      loadTextContent('../policies/sign-in.xml'),
       (xml, word) => replace(xml, word.key, word.value)
     )
   }
 }
 
+var signInPolicy = '<policies><inbound><include-fragment fragment-id="sign-in" /><base /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+
 // APIM uses a product without subscriptions for calls without a key. Its policy checks the token.
 resource agentProduct 'Microsoft.ApiManagement/service/products@2024-05-01' = {
   parent: apim
-  name: 'agents'
-  properties: { displayName: 'Agents', description: 'Sign in with a Microsoft Entra token.', subscriptionRequired: false, state: 'published' }
+  name: 'azure-agents'
+  properties: { displayName: 'Azure agents: Entra token', description: 'Sign in with a Microsoft Entra token.', subscriptionRequired: false, state: 'published' }
 }
 
 resource agentProductPolicy 'Microsoft.ApiManagement/service/products/policies@2024-05-01' = {
   parent: agentProduct
   name: 'policy'
-  properties: {
-    format: 'rawxml'
-    value: '<policies><inbound><include-fragment fragment-id="sign-in" /><base /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
-  }
+  properties: { format: 'rawxml', value: signInPolicy }
   dependsOn: [ signInFragment ]
 }
 
@@ -377,7 +469,7 @@ resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
           command: [ 'sh', '-c', 'pip install -q --no-cache-dir --root-user-action=ignore agent-framework-core==1.29.0 agent-framework-openai==1.19.1 mcp==2.3.0 \'tenacity>=9.1.4,<10\' azure-identity && echo "$AGENT_CODE" | base64 -d > /tmp/agent.py && exec python -u /tmp/agent.py' ]
           resources: { cpu: json('0.25'), memory: '0.5Gi' }
           env: [
-            { name: 'AGENT_CODE', value: loadFileAsBase64('agent.py') }
+            { name: 'AGENT_CODE', value: loadFileAsBase64('../app/aca_agent.py') }
             { name: 'APIM_URL', value: apim.properties.gatewayUrl }
             { name: 'TOKEN_AUDIENCE', value: tokenAudience }
             { name: 'MODEL', value: model.name }
@@ -448,5 +540,6 @@ output projectEndpoint string = 'https://${foundry.properties.customSubDomainNam
 output foundryModel string = '${modelConnection.name}/${secondModel.name}'
 output tokenAudience string = tokenAudience
 output entraAppId string = gatewayApp.appId
+output appBId string = appB.appId
 output gatewayUrl string = apim.properties.gatewayUrl
 output allowedFoundryAgentId string = foundryAgentId

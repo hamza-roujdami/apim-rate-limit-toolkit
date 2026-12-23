@@ -1,6 +1,6 @@
 """LAB ONLY. Creates the Foundry agent and asks it one question.
 
-Usage: python lab/foundry_agent.py <azure-subscription-id> <resource-group>
+Usage: python lab/app/foundry_agent.py <azure-subscription-id> <resource-group>
 Needs Azure CLI signed in, and the Foundry User role (see userObjectId in main.bicep).
 """
 
