@@ -1,5 +1,7 @@
 # APIM Rate Limit Toolkit
 
+> Community project. Not an official Microsoft product. Always test outside production first.
+
 **Set rate limits in Azure API Management (APIM) without blocking real applications by mistake.**
 
 A rate limit protects your backends from too many calls: a busy app, a script with a bug, or an AI agent stuck in a loop. But if the limit is too low, you block the people and applications that depend on you. It's hard to know the right number before you try it.
@@ -11,8 +13,6 @@ This toolkit helps you choose with your own data:
 3. **Watch:** see who is being blocked, and why.
 
 It works for **REST APIs, MCP servers and AI models**, and there is nothing to install.
-
-> Community project. Not an official Microsoft product. Always test outside production first.
 
 ## Contents
 
@@ -26,9 +26,11 @@ It works for **REST APIs, MCP servers and AI models**, and there is nothing to i
 - [AI models](#ai-models)
 - [Good to know](#good-to-know)
 
-**[Part 2: Try it in a lab](#part-2-try-it-in-a-lab)** (optional): see it work with made-up APIs, AI models and agents, in a new resource group. You don't need it to use Part 1.
+**[Part 2: Try it in a lab](#part-2-try-it-in-a-lab)** (optional): see APIM check who is calling, then limit how much they call. It uses made-up APIs, AI models and agents, in a new resource group. You don't need it to use Part 1.
 
 - [What the lab looks like](#what-the-lab-looks-like)
+- [Who are you?](#who-are-you)
+- [Too many calls?](#too-many-calls)
 - [Run it](#run-it)
 - [What we tested, and the results](#what-we-tested-and-the-results)
 
@@ -134,10 +136,11 @@ Limit calls as above, then add a token limit, because one call can use 50 tokens
 
 - **Limits are per caller.** A caller is an APIM subscription. Apps that share a subscription share its limit.
 - **Calls without a subscription share one counter per rule,** so one busy app can block the others. Give each app its own subscription where you can.
-- **Agents that sign in with Microsoft Entra and no subscription** can still get their own counter. Check the token in the API's inbound policy, before `<base />`, and put the caller's ID in the variable `rl-caller`. For an example, see `agent-sign-in` in [`main.bicep`](lab/main.bicep). Only use an ID from a token you have validated. The queries can't tell these callers apart: they show them together as `no-subscription`, so `what-if.kql` may estimate too many blocked calls.
+- **Agents that sign in with Microsoft Entra and no subscription** can still get their own counter. Check the token in the API's inbound policy, before `<base />`, and put the caller's ID in the variable `rl-caller`. For an example, see [`sign-in.xml`](lab/sign-in.xml). Only use an ID from a token you have validated. The queries can't tell these callers apart: they show them together as `no-subscription`, so `what-if.kql` may estimate too many blocked calls.
 - **APIs without `<base />` in their inbound policy skip this fragment.** The what-if query can't see this, so check those APIs one by one.
 - **Why not the simpler `rate-limit` policy?** APIM doesn't allow it at All APIs level, and it ignores calls without a subscription. Its limits also add up: in our test, a default of 20 blocked an API that had its own limit of 800.
 - **Rate limiting is never exact,** and the queries are estimates. They check every 60-second window in 10-second steps.
+- **APIM passes the caller's subscription key on to the backend by default.** If the backend shouldn't see it, remove the header at the end of `<inbound>` ([how to](https://learn.microsoft.com/azure/api-management/api-management-subscriptions#use-a-subscription-key)).
 - **Several regions or gateways?** Each one counts separately.
 - **Your exports may contain sensitive data.** Don't commit query results to Git.
 
@@ -145,7 +148,12 @@ Limit calls as above, then add a token limit, because one call can use 50 tokens
 
 # Part 2: Try it in a lab
 
-The lab is a small, separate example of a typical setup. Use it to see the limits work, or to test a change before you use it in your environment. Everything it needs is in [`lab`](lab), and it uses the same policy files as Part 1.
+The lab is a small, separate example of a typical setup. It shows the two questions APIM asks for every call:
+
+1. **Who are you?** APIM checks the caller, and which APIs it may use.
+2. **Too many calls?** APIM counts the calls of each caller, and blocks those over the limit.
+
+The order matters: APIM can only give each caller its own limit if it knows who is calling. Everything is in [`lab`](lab), and it uses the same limit policies as Part 1.
 
 ### What the lab looks like
 
@@ -153,37 +161,56 @@ The lab is a small, separate example of a typical setup. Use it to see the limit
  CONSUMERS                    APIM                              BACKENDS
  who calls                    the front door                    who answers
 
- test.py ─────────────┐    ┌──────────────────────────┐    ┌──► REST APIs
- plays two apps       │    │ 1. Who are you?          │    │    orders-api, reports-api
- (subscription keys)  │    │    key or Entra identity │    │    (made-up answers)
-                      │    │                          │    │
- agent.py ────────────┤    │ 2. Too many calls?       │    ├──► MCP servers
- on Container Apps    ├───►│    ◄── RATE LIMIT        ├───►│    orders-mcp (from orders-api)
- (Entra identity)     │    │                          │    │    docs-mcp (Microsoft Learn)
-                      │    │ 3. Too many tokens?      │    │
- foundry_agent.py ────┘    │    ◄── TOKEN LIMIT       │    └──► AI models in Foundry
+ app-a, app-b ────────┐    ┌──────────────────────────┐    ┌──► REST APIs
+ external apps        │    │ 1. Who are you?          │    │    orders-api, reports-api
+ (one key each)       │    │    key or Entra token    │    │    (made-up answers)
+                      │    │    May you call this API?│    │
+ agent.py ────────────┤    │                          │    ├──► MCP servers
+ on Container Apps    ├───►│ 2. Too many calls?       ├───►│    orders-mcp (from orders-api)
+ (Entra token)        │    │    ◄── RATE LIMIT        │    │    docs-mcp (Microsoft Learn)
+                      │    │    Too many tokens?      │    │
+ Foundry agent ───────┘    │    ◄── TOKEN LIMIT       │    └──► AI models in Foundry
  in Microsoft Foundry      │    (AI models only)      │         gpt-4.1-mini
- (Entra identity)          │                          │         gpt-5.4-mini
-                           │ 4. Forward the call      │
+ (Entra token)             │                          │         gpt-5.4-mini
+                           │ 3. Forward the call      │
                            └────────────┬─────────────┘
                                         │
                                         ▼
-                           Over the limit? APIM answers
-                           "429: too many requests" and
-                           the backend is never called
+                           Not allowed? 401 or 403
+                           Over the limit? 429
+                           The backend is never called
 ```
 
-| Consumer | What it does | What it calls through APIM |
-|---|---|---|
-| [`test.py`](lab/test.py) | Sends bursts of calls and checks which ones are blocked | All the lab APIs |
-| [`agent.py`](lab/agent.py) (Microsoft Agent Framework) | Asks a question every 5 minutes | `model-api`, `orders-mcp`, `reports-api` |
-| [`foundry_agent.py`](lab/foundry_agent.py) | Creates a Foundry agent and asks it a question | `assistant-api`, `orders-mcp` |
+### Who are you?
 
-The two agents use no keys. They sign in with Microsoft Entra, and APIM lists which agent may call which API. `agent.py` uses its managed identity. The Foundry agent uses its project's managed identity for the model, and its own agent identity for the MCP server.
+| Consumer | How it signs in | What it may call |
+|---|---|---|
+| `app-a` and `app-b`: external apps that can't use Microsoft Entra, played by [`test.py`](lab/test.py) | Its own subscription key | The APIs in the product `external-apps` |
+| [`agent.py`](lab/agent.py): Microsoft Agent Framework, asks a question every 5 minutes | Token from its managed identity | `model-api`, `orders-mcp`, `reports-api` |
+| Foundry agent, created by [`foundry_agent.py`](lab/foundry_agent.py) | Model: token from the project's managed identity. MCP: token from the agent's own identity | `assistant-api`, `orders-mcp` |
+
+The good practices behind it:
+
+- **One identity or key per app, never shared.** Otherwise APIM can't tell the apps apart.
+- **Entra tokens where possible, keys where not.** A key alone is [not a strong form of authentication](https://learn.microsoft.com/azure/api-management/authentication-authorization-overview#client-side-options), so keep it for apps that can't do better, store it safely and change it regularly.
+- **Only the APIs they need.** A key opens one product, not all APIs. For tokens, [`sign-in.xml`](lab/sign-in.xml) has one list of who may call what.
+- **Tokens made for this APIM only.** The lab has its own Entra app, so a token for another service is refused.
+- **APIM signs in to the AI models itself,** with its managed identity. Apps never get a model key, and APIM doesn't pass their own key on to the models or to `docs-mcp`.
+
+Keys and tokens work side by side because every one of these APIs requires a key. Calls without a key go to a second product, `agents`, whose policy checks the token.
+
+### Too many calls?
+
+These are the two policies from Part 1. Each caller has its own counter, whether it uses a key or a token.
+
+| Limit | Policy | Example in the lab |
+|---|---|---|
+| Calls per minute | [`rate-limits.xml`](policies/rate-limits.xml) | 20 by default, 30 for `orders-api`, 10 for `docs-mcp` |
+| Tokens per minute (AI models) | [`token-limits.xml`](policies/token-limits.xml) | 5,000 by default, 2,000 for `model-api` |
 
 ### Run it
 
-You need the Azure CLI, Python 3, and permission to create resources **and role assignments** in a **non-production** subscription, with quota for the two models. A new APIM instance usually takes 30 minutes or more. **The lab costs money until you delete it.**
+You need the Azure CLI, Python 3, and permission to create resources, **role assignments** and an **Entra app** in a **non-production** environment, with quota for the two models. A new APIM instance usually takes 30 minutes or more. **The lab costs money until you delete it.**
 
 > The parts of this lab are tested, but we built it in stages. Creating all of it at once in an empty resource group isn't tested yet.
 
@@ -198,7 +225,7 @@ az group create --subscription $SUB -n $RG -l uaenorth
 az deployment group create --subscription $SUB -g $RG -n lab -f lab/main.bicep -p userObjectId=$ME
 ```
 
-**2. Test the limits.** This runs 16 checks:
+**2. Test it.** This runs 23 checks: who are you, too many calls, and too many tokens. It plays the two external apps, and also signs in as you to test Entra tokens:
 
 ```bash
 python3 lab/test.py $SUB $RG
@@ -214,9 +241,11 @@ python3 lab/foundry_agent.py $SUB $RG
 
 **4. See the results in the logs.** Run the queries from Part 1 with the lab's APIM name. The first logs of a new workspace can take about 30 minutes.
 
-**5. Delete everything** when you're done:
+**5. Delete everything** when you're done. The Entra app isn't in the resource group, so delete it too:
 
 ```bash
+APP=$(az deployment group show --subscription $SUB -g $RG -n lab --query properties.outputs.entraAppId.value -o tsv)
+az ad app delete --id $APP
 az group delete --subscription $SUB -n $RG
 ```
 
@@ -226,10 +255,24 @@ To create the lab again soon after, use another resource group name. Azure keeps
 
 Tested in December 2026 on a **classic Developer** instance with made-up APIs, two Foundry models (the limits with `gpt-4.1-mini`, the Foundry agent with `gpt-5.4-mini`) and two MCP servers. **Not tested on the v2 tiers**, which [count calls differently](https://learn.microsoft.com/azure/api-management/api-management-sample-flexible-throttling), so test again there.
 
+**Who are you?**
+
+| Call | Answer |
+|---|---|
+| No key and no token | 401 |
+| Wrong key | 401 |
+| App with its own key | 200 |
+| App with a valid key, on an API outside its product | 401 |
+| Entra token, caller on the list for this API | 200 |
+| Entra token, caller not on the list for this API | 403 |
+
+**Too many calls?**
+
 | Type | Test | Limit | Sent | Allowed |
 |---|---|---|---|---|
 | REST | API that isn't listed (default) | 20 | 40 | 20 |
 | REST | Same API, another caller | 20 | 40 | 20 |
+| REST | Same API, a caller with an Entra token | 20 | 40 | 20 |
 | REST | Operation with its own limit | 60 | 90 | 60 |
 | REST | API limit shared by two operations | 30 | 50 | 30 |
 | REST | Higher limit, ID typed in different case | 100 | 130 | 100 |
@@ -238,8 +281,8 @@ Tested in December 2026 on a **classic Developer** instance with made-up APIs, t
 | REST | API without `<base />` (known gap) | not applied | 40 | 40 |
 | MCP | External MCP server with its own limit | 10 | 14 | 10 |
 | MCP | MCP server built from a REST API (default) | 20 | 25 | 20 |
-| AI | Model with its own token limit | 2,000 tokens | until blocked | 2,284 tokens |
-| AI | Model with the default token limit | 5,000 tokens | until blocked | 5,730 tokens |
+| AI | Model with its own token limit | 2,000 tokens | until blocked | 2,252 tokens |
+| AI | Model with the default token limit | 5,000 tokens | until blocked | 5,739 tokens |
 
 For the REST and MCP tests where the limits applied, `what-if.kql` estimated the number of blocked calls exactly, or within one call. The tests send short bursts. Real traffic is less regular, so expect differences.
 

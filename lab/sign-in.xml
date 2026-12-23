@@ -1,0 +1,29 @@
+<!--
+  LAB ONLY. Policy fragment "sign-in": who are you, and may you call this API?
+  For callers with a Microsoft Entra token and no subscription key. main.bicep fills in the words in CAPITALS.
+-->
+<fragment>
+    <!-- 1. Is the token real, from our tenant, and made for this APIM? If not: 401. -->
+    <validate-azure-ad-token tenant-id="TENANT_ID" failed-validation-httpcode="401" output-token-variable-name="token">
+        <audiences>
+            <audience>APP_ID</audience>
+            <audience>APP_URI</audience>
+        </audiences>
+    </validate-azure-ad-token>
+    <!-- 2. Remember who it is. The rate and token limits use this to give each caller its own counter. -->
+    <set-variable name="rl-caller" value="@(((Jwt)context.Variables["token"]).Claims.GetValueOrDefault("oid", "unknown"))" />
+    <!-- 3. Is this caller on the list for this API? If not: 403. -->
+    <set-variable name="allowed" value="@{
+        var access = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+            ACCESS_LIST
+        };
+        return access.ContainsKey(context.Api.Id) && access[context.Api.Id].Split(',').Contains((string)context.Variables["rl-caller"]);
+    }" />
+    <choose>
+        <when condition="@(!(bool)context.Variables["allowed"])">
+            <return-response>
+                <set-status code="403" reason="Caller not allowed on this API" />
+            </return-response>
+        </when>
+    </choose>
+</fragment>

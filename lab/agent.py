@@ -16,7 +16,7 @@ credential = ManagedIdentityCredential()
 
 
 def token():
-    return credential.get_token("https://cognitiveservices.azure.com/.default").token
+    return credential.get_token(f"{os.environ['TOKEN_AUDIENCE']}/.default").token
 
 
 async def model_token():  # the model client needs an async function

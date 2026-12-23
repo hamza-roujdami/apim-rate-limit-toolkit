@@ -1,7 +1,8 @@
-"""LAB ONLY. Sends bursts of calls to the lab APIM and checks which ones the policy blocks.
+"""LAB ONLY. Checks both parts of the lab: "who are you?" and "too many calls?".
 
 Usage: python lab/test.py <azure-subscription-id> <resource-group>
-Needs Azure CLI signed in. Reads the lab's own test keys; never prints them.
+It plays two external apps, app-a and app-b, with one key each. It also signs in as you, with a Microsoft Entra token.
+Needs Azure CLI signed in. Reads the lab's own test keys and never prints them.
 """
 
 import http.client
@@ -28,6 +29,19 @@ def key(name):
     return az("rest", "--method", "post", "--url", url)["primaryKey"]
 
 
+def entra_token():
+    """A token for the lab's APIM, for the person signed in to the Azure CLI."""
+    outputs = az("deployment", "group", "show", "--subscription", SUBSCRIPTION, "-g", GROUP, "-n", "lab", "--query", "properties.outputs")
+    return az("account", "get-access-token", "--subscription", SUBSCRIPTION, "--resource", outputs["tokenAudience"]["value"])["accessToken"]
+
+
+def sign_in(caller):
+    """Headers that say who is calling: a key for an app, a token for you, nothing for anyone else."""
+    if caller == "you":
+        return {"Authorization": f"Bearer {TOKEN}"}
+    return {"Ocp-Apim-Subscription-Key": KEYS[caller]} if caller else {}
+
+
 def connect():
     """Open a connection. Retrying here is safe: no call has been sent yet, so nothing is counted."""
     for attempt in range(5):
@@ -41,7 +55,7 @@ def connect():
 
 
 def send(connection, path, caller=None):
-    connection.request("GET", f"/{path}", headers={"Ocp-Apim-Subscription-Key": KEYS[caller]} if caller else {})
+    connection.request("GET", f"/{path}", headers=sign_in(caller))
     response = connection.getresponse()
     response.read()
     return response.status, response.headers
@@ -62,10 +76,38 @@ def burst(paths, count, caller=None):
 
 
 KEYS = {name: key(name) for name in ("app-a", "app-b")}
+TOKEN = entra_token()
+failures = 0
+
+
+def check(ok, message):
+    global failures
+    failures += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  {message}", flush=True)
+
+
+print("== Who are you?")
+KEYS["wrong key"] = "0" * 32
+for name, method, path, caller, expected in [
+    ("No key and no token", "GET", "reports-api/get-report", None, 401),
+    ("Wrong key", "GET", "reports-api/get-report", "wrong key", 401),
+    ("App with its own key", "GET", "orders-api/get-order", "app-a", 200),
+    ("App with a valid key, on an API outside its product", "POST", "assistant-api/chat/completions", "app-a", 401),
+    ("Entra token, caller on the list for this API", "GET", "reports-api/get-report", "you", 200),
+    ("Entra token, caller not on the list for this API", "GET", "orders-api/get-order", "you", 403),
+]:
+    connection = connect()
+    connection.request(method, f"/{path}", "{}" if method == "POST" else None, {**sign_in(caller), "Content-Type": "application/json"})
+    status = connection.getresponse().status
+    check(status == expected, f"{name}: {status}")
+time.sleep(61)  # start the next part with fresh counters
+
+print("== Too many calls?")
 SCENARIOS = [
     # name, paths, calls per path, caller, calls expected to get through
     ("Default limit applies to an unlisted API", ["reports-api/get-report"], 40, "app-a", 20),
     ("Another caller has its own counter", ["reports-api/get-report"], 40, "app-b", 20),
+    ("So does a caller with an Entra token", ["reports-api/get-report"], 40, "you", 20),
     ("Operation limit replaces the default", ["orders-api/list-orders"], 90, "app-a", 60),
     ("API limit is shared by its other operations", ["orders-api/get-order", "orders-api/get-invoice"], 25, "app-a", 30),
     ("Higher limit works, even if the ID uses different case", ["Chat-API/chat-completions"], 130, "app-a", 100),
@@ -74,7 +116,6 @@ SCENARIOS = [
     ("KNOWN GAP: an API without <base /> is not limited", ["nobase-api/get-item"], 40, "app-a", 40),
 ]
 
-failures = 0
 for name, paths, count, caller, expected in SCENARIOS:
     if time.time() % 60 > 35:  # keep each burst inside one clock minute, so the logs line up with what-if.kql
         time.sleep(62 - time.time() % 60)
@@ -106,19 +147,13 @@ print(f"{'PASS' if ok else 'FAIL'}  Caller works again after a minute: {status},
 
 def post(connection, path, caller, body):
     headers = {
-        "Ocp-Apim-Subscription-Key": KEYS[caller],
+        **sign_in(caller),
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
     }
     connection.request("POST", f"/{path}", json.dumps(body), headers)
     response = connection.getresponse()
     return response.status, response.headers, response.read().decode()
-
-
-def check(ok, message):
-    global failures
-    failures += not ok
-    print(f"{'PASS' if ok else 'FAIL'}  {message}", flush=True)
 
 
 # ---- MCP servers ----
@@ -138,22 +173,23 @@ remaining = int(call("orders-api/get-order", "app-b")[1]["X-RateLimit-Remaining"
 check(remaining == 9, f"Its tool calls also count for the REST API: {30 - 1 - remaining} of 20 counted")
 
 # ---- AI models ----
+print("== Too many tokens?")
 question = {"model": "lab-model", "max_tokens": 400, "messages": [{"role": "user", "content": "Write 300 words about bridges."}]}
 PARALLEL = 3  # one at a time can take over a minute, and then the limit starts again
 
 
-def ask(api):
+def ask(api, caller):
     try:
-        return post(connect(), f"{api}/chat/completions", "app-b", question)
+        return post(connect(), f"{api}/chat/completions", caller, question)
     except OSError:  # slow model answer: its tokens still count, but we can't see how many
         return None
 
 
-for api, limit in (("model-api", 2000), ("assistant-api", 5000)):
+for api, limit, caller in (("model-api", 2000, "app-b"), ("assistant-api", 5000, "you")):
     used, lost, blocked, start = 0, 0, None, time.time()
     for _ in range(6):  # 18 calls: stay below the call limit of 20
         with ThreadPoolExecutor(PARALLEL) as pool:
-            replies = list(pool.map(ask, [api] * PARALLEL))
+            replies = list(pool.map(ask, [api] * PARALLEL, [caller] * PARALLEL))
         lost += replies.count(None)
         for status, _headers, body in filter(None, replies):
             if status == 200:

@@ -1,5 +1,6 @@
 // LAB ONLY. Creates a small classic APIM instance with made-up APIs to test the toolkit.
 targetScope = 'resourceGroup'
+extension microsoftGraphV1 // creates the Entra app, see bicepconfig.json
 
 param location string = resourceGroup().location
 param publisherEmail string = 'lab@example.com'
@@ -8,7 +9,7 @@ param modelVersion string = '2025-04-14'
 param secondModelName string = 'gpt-5.4-mini'
 param secondModelVersion string = '2026-03-17'
 
-@description('Your Entra object ID. Gives you the Foundry User role, needed to create the Foundry agent.')
+@description('Your Entra object ID. Lets test.py sign in as you, and gives you the Foundry User role to create the Foundry agent.')
 param userObjectId string = ''
 
 @description('Object ID of the Foundry agent. foundry_agent.py prints it after it creates the agent.')
@@ -67,10 +68,10 @@ resource globalPolicy 'Microsoft.ApiManagement/service/policies@2024-05-01' = {
 
 // ---- Made-up APIs. APIM answers most of them itself, so no backend is needed. ----
 var apis = [
-  { id: 'orders-api', operations: [ 'list-orders', 'get-order', 'get-invoice' ], key: false, base: true, status: 200 }
+  { id: 'orders-api', operations: [ 'list-orders', 'get-order', 'get-invoice' ], key: true, base: true, status: 200 }
   { id: 'Chat-API', operations: [ 'chat-completions' ], key: true, base: true, status: 200 } // different case from the limits list
-  { id: 'reports-api', operations: [ 'get-report' ], key: false, base: true, status: 200 } // not in the limits list: default applies
-  { id: 'open-api', operations: [ 'get-item' ], key: false, base: true, status: 200 } // no subscription key needed
+  { id: 'reports-api', operations: [ 'get-report' ], key: true, base: true, status: 200 } // not in the limits list: default applies
+  { id: 'open-api', operations: [ 'get-item' ], key: false, base: true, status: 200 } // open to anyone, on purpose
   { id: 'status-api', operations: [ 'get-status' ], key: false, base: true, status: 200 } // exempt
   { id: 'nobase-api', operations: [ 'get-item' ], key: true, base: false, status: 200 } // missing <base />: skips All APIs policy
   { id: 'busy-backend', operations: [ 'get-item' ], key: false, base: false, status: 429 } // plays an overloaded backend
@@ -86,7 +87,6 @@ resource api 'Microsoft.ApiManagement/service/apis@2024-05-01' = [for a in apis:
   parent: apim
   name: a.id
   properties: { displayName: a.id, path: a.id, protocols: [ 'https' ], subscriptionRequired: a.key }
-  dependsOn: [ signInFragment ] // never leave an API open without the sign-in check
 }]
 
 resource operation 'Microsoft.ApiManagement/service/apis/operations@2024-05-01' = [for o in operations: {
@@ -100,9 +100,8 @@ resource apiPolicy 'Microsoft.ApiManagement/service/apis/policies@2024-05-01' = 
   name: 'policy'
   properties: {
     format: 'rawxml'
-    value: '<policies><inbound>${contains(answers, a.id) ? '<set-variable name="allowed-agents" value="${allowedAgents[a.id]}" /><include-fragment fragment-id="agent-sign-in" />' : ''}${a.base ? '<base />' : ''}<return-response><set-status code="${a.status}" reason="Lab" />${contains(answers, a.id) ? '<set-header name="Content-Type" exists-action="override"><value>application/json</value></set-header><set-body>${answers[a.id]}</set-body>' : ''}</return-response></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+    value: '<policies><inbound>${a.base ? '<base />' : ''}<return-response><set-status code="${a.status}" reason="Lab" />${contains(answers, a.id) ? '<set-header name="Content-Type" exists-action="override"><value>application/json</value></set-header><set-body>${answers[a.id]}</set-body>' : ''}</return-response></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
   }
-  dependsOn: [ signInFragment ]
 }]
 
 // A real backend call that returns 429, to tell backend 429s from APIM 429s.
@@ -116,12 +115,6 @@ resource partnerOp 'Microsoft.ApiManagement/service/apis/operations@2024-05-01' 
   name: 'get-item'
   properties: { displayName: 'get-item', method: 'GET', urlTemplate: '/get-item' }
 }
-
-resource callers 'Microsoft.ApiManagement/service/subscriptions@2024-05-01' = [for c in [ 'app-a', 'app-b' ]: {
-  parent: apim
-  name: c
-  properties: { displayName: c, scope: '/apis', state: 'active' }
-}]
 
 // ---- AI models: a real Foundry model behind two APIs ----
 resource foundry 'Microsoft.CognitiveServices/accounts@2025-06-01' = {
@@ -170,8 +163,7 @@ var modelApis = [ 'model-api', 'assistant-api' ] // own token limit, default tok
 resource modelApi 'Microsoft.ApiManagement/service/apis@2024-05-01' = [for id in modelApis: {
   parent: apim
   name: id
-  properties: { displayName: id, path: id, protocols: [ 'https' ], subscriptionRequired: false, serviceUrl: '${foundry.properties.endpoint}openai/v1' }
-  dependsOn: [ signInFragment ]
+  properties: { displayName: id, path: id, protocols: [ 'https' ], subscriptionRequired: true, serviceUrl: '${foundry.properties.endpoint}openai/v1' }
 }]
 
 resource chatOperation 'Microsoft.ApiManagement/service/apis/operations@2024-05-01' = [for (id, i) in modelApis: {
@@ -180,14 +172,17 @@ resource chatOperation 'Microsoft.ApiManagement/service/apis/operations@2024-05-
   properties: { displayName: 'chat-completions', method: 'POST', urlTemplate: '/chat/completions' }
 }]
 
+// By default APIM passes the caller's key on to the backend. Remove it before the call leaves APIM.
+var dropKey = '<set-header name="Ocp-Apim-Subscription-Key" exists-action="delete" />'
+
 resource modelPolicy 'Microsoft.ApiManagement/service/apis/policies@2024-05-01' = [for (id, i) in modelApis: {
   parent: modelApi[i]
   name: 'policy'
   properties: {
     format: 'rawxml'
-    value: '<policies><inbound><set-variable name="allowed-agents" value="${allowedAgents[id]}" /><include-fragment fragment-id="agent-sign-in" /><base /><include-fragment fragment-id="token-limits" /><authentication-managed-identity resource="https://cognitiveservices.azure.com" /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+    value: '<policies><inbound><base /><include-fragment fragment-id="token-limits" />${dropKey}<authentication-managed-identity resource="https://cognitiveservices.azure.com" /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
   }
-  dependsOn: [ tokenFragment, signInFragment ]
+  dependsOn: [ tokenFragment ]
 }]
 
 // Log token counts only. Prompts and answers are not logged.
@@ -216,21 +211,11 @@ resource ordersMcp 'Microsoft.ApiManagement/service/apis@2025-09-01-preview' = {
     displayName: 'orders-mcp'
     path: 'orders-mcp'
     protocols: [ 'https' ]
-    subscriptionRequired: false
+    subscriptionRequired: true
     #disable-next-line BCP037
     mcpTools: [ { name: 'get_order', description: 'Get an order', operationId: '${apim.id}/apis/orders-api/operations/get-order' } ]
   }
-  dependsOn: [ operation, signInFragment ]
-}
-
-resource ordersMcpPolicy 'Microsoft.ApiManagement/service/apis/policies@2025-09-01-preview' = {
-  parent: ordersMcp
-  name: 'policy'
-  properties: {
-    format: 'rawxml'
-    value: '<policies><inbound><set-variable name="allowed-agents" value="${allowedAgents['orders-mcp']}" /><include-fragment fragment-id="agent-sign-in" /><base /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
-  }
-  dependsOn: [ signInFragment ]
+  dependsOn: [ operation ]
 }
 
 resource docsBackend 'Microsoft.ApiManagement/service/backends@2025-09-01-preview' = {
@@ -254,44 +239,117 @@ resource docsMcp 'Microsoft.ApiManagement/service/apis@2025-09-01-preview' = {
   }
 }
 
-// ---- Agents: both sign in to APIM with Entra identities. No keys. ----
-// 1. Agent Framework agent on Container Apps: model-api + orders-mcp + reports-api
-// 2. Foundry agent (created by foundry_agent.py): assistant-api + orders-mcp
-var agentAudience = 'https://cognitiveservices.azure.com'
-
-// Who may call each API without a subscription key. orders-api is here because orders-mcp calls it with the agent's token.
-var ordersAgents = join(filter([ agentApp.identity.principalId, foundryAgentId ], id => !empty(id)), ',')
-var allowedAgents = {
-  'model-api': agentApp.identity.principalId
-  'reports-api': agentApp.identity.principalId
-  'orders-mcp': ordersAgents
-  'orders-api': ordersAgents
-  'assistant-api': project.identity.principalId // Foundry calls models with the project's identity
-}
-
-// Checks the token, then the list above, then gives each agent its own limit counter (rl-caller).
-resource signInFragment 'Microsoft.ApiManagement/service/policyFragments@2024-05-01' = {
-  parent: apim
-  name: 'agent-sign-in'
+resource docsMcpPolicy 'Microsoft.ApiManagement/service/apis/policies@2025-09-01-preview' = {
+  parent: docsMcp
+  name: 'policy'
   properties: {
     format: 'rawxml'
-    value: replace(replace('''<fragment>
-  <choose>
-    <when condition="@(context.Subscription == null)">
-      <validate-azure-ad-token tenant-id="TENANT" failed-validation-httpcode="401" output-token-variable-name="agent-token">
-        <audiences><audience>AUDIENCE</audience></audiences>
-      </validate-azure-ad-token>
-      <set-variable name="rl-caller" value="@(((Jwt)context.Variables["agent-token"]).Claims.GetValueOrDefault("oid", "unknown"))" />
-      <choose>
-        <when condition="@(!((string)context.Variables["allowed-agents"]).Split(',').Contains((string)context.Variables["rl-caller"]))">
-          <return-response><set-status code="403" reason="Agent not allowed" /></return-response>
-        </when>
-      </choose>
-    </when>
-  </choose>
-</fragment>''', 'TENANT', tenant().tenantId), 'AUDIENCE', agentAudience)
+    value: '<policies><inbound><base />${dropKey}</inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
   }
 }
+
+// ---- Who are you? 1. External apps that can't use Entra: one subscription key per app ----
+// Their keys only open the APIs in this product. assistant-api isn't one of them.
+var externalApis = [ 'orders-api', 'Chat-API', 'reports-api', 'nobase-api', 'partner-api', 'model-api', 'orders-mcp', 'docs-mcp' ]
+
+resource externalProduct 'Microsoft.ApiManagement/service/products@2024-05-01' = {
+  parent: apim
+  name: 'external-apps'
+  properties: { displayName: 'External apps', description: 'Sign in with a subscription key.', subscriptionRequired: true, approvalRequired: true, state: 'published' }
+}
+
+resource externalLinks 'Microsoft.ApiManagement/service/products/apis@2024-05-01' = [for id in externalApis: {
+  parent: externalProduct
+  name: id
+  dependsOn: [ api, partnerApi, modelApi, ordersMcp, docsMcp ]
+}]
+
+resource callers 'Microsoft.ApiManagement/service/subscriptions@2024-05-01' = [for c in [ 'app-a', 'app-b' ]: {
+  parent: apim
+  name: c
+  properties: { displayName: c, scope: externalProduct.id, state: 'active' }
+}]
+
+// ---- Who are you? 2. Agents: a Microsoft Entra token made for this APIM, no keys ----
+// Agent Framework agent on Container Apps, and a Foundry agent created by foundry_agent.py.
+var tokenAudience = 'api://${tenant().tenantId}/apim-ratelimit-${suffix}'
+var azureCli = '04b07795-8ddb-461a-bbee-02f9e1bf7b46'
+
+// The Entra app that stands for this APIM. Tokens made for it don't work anywhere else.
+resource gatewayApp 'Microsoft.Graph/applications@v1.0' = {
+  uniqueName: 'apim-ratelimit-${suffix}'
+  displayName: 'APIM rate limit lab (${suffix})'
+  signInAudience: 'AzureADMyOrg'
+  identifierUris: [ tokenAudience ]
+  api: {
+    requestedAccessTokenVersion: 2
+    // Lets test.py get a token as you, through the Azure CLI. The agents don't need this.
+    oauth2PermissionScopes: [
+      {
+        id: guid(suffix, 'call-apis')
+        value: 'call-apis'
+        type: 'User'
+        isEnabled: true
+        adminConsentDisplayName: 'Call the lab APIs'
+        adminConsentDescription: 'Call the lab APIs through API Management.'
+        userConsentDisplayName: 'Call the lab APIs'
+        userConsentDescription: 'Call the lab APIs through API Management.'
+      }
+    ]
+    preAuthorizedApplications: [ { appId: azureCli, delegatedPermissionIds: [ guid(suffix, 'call-apis') ] } ]
+  }
+}
+
+resource gatewayPrincipal 'Microsoft.Graph/servicePrincipals@v1.0' = { appId: gatewayApp.appId }
+
+var agentApis = [ 'model-api', 'assistant-api', 'orders-mcp', 'orders-api', 'reports-api' ]
+
+// Who may call what. orders-api is here because orders-mcp calls it with the agent's token.
+var acaAgent = agentApp.identity.principalId
+var access = {
+  'model-api': [ acaAgent ]
+  'reports-api': [ acaAgent, userObjectId ]
+  'orders-mcp': [ acaAgent, foundryAgentId ]
+  'orders-api': [ acaAgent, foundryAgentId ]
+  'assistant-api': [ project.identity.principalId, userObjectId ] // Foundry calls models with the project's identity
+}
+var accessList = join(map(items(access), a => '{ "${a.key}", "${join(filter(a.value, id => !empty(id)), ',')}" }'), ',\n            ')
+
+resource signInFragment 'Microsoft.ApiManagement/service/policyFragments@2024-05-01' = {
+  parent: apim
+  name: 'sign-in'
+  properties: {
+    format: 'rawxml'
+    value: reduce(
+      items({ TENANT_ID: tenant().tenantId, APP_ID: gatewayApp.appId, APP_URI: tokenAudience, ACCESS_LIST: accessList }),
+      loadTextContent('sign-in.xml'),
+      (xml, word) => replace(xml, word.key, word.value)
+    )
+  }
+}
+
+// APIM uses a product without subscriptions for calls without a key. Its policy checks the token.
+resource agentProduct 'Microsoft.ApiManagement/service/products@2024-05-01' = {
+  parent: apim
+  name: 'agents'
+  properties: { displayName: 'Agents', description: 'Sign in with a Microsoft Entra token.', subscriptionRequired: false, state: 'published' }
+}
+
+resource agentProductPolicy 'Microsoft.ApiManagement/service/products/policies@2024-05-01' = {
+  parent: agentProduct
+  name: 'policy'
+  properties: {
+    format: 'rawxml'
+    value: '<policies><inbound><include-fragment fragment-id="sign-in" /><base /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+  }
+  dependsOn: [ signInFragment ]
+}
+
+resource agentLinks 'Microsoft.ApiManagement/service/products/apis@2024-05-01' = [for id in agentApis: {
+  parent: agentProduct
+  name: id
+  dependsOn: [ api, modelApi, ordersMcp, agentProductPolicy ] // the token check must be there before the APIs open
+}]
 
 resource agentEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
   name: 'cae-ratelimit-${suffix}'
@@ -321,6 +379,7 @@ resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
           env: [
             { name: 'AGENT_CODE', value: loadFileAsBase64('agent.py') }
             { name: 'APIM_URL', value: apim.properties.gatewayUrl }
+            { name: 'TOKEN_AUDIENCE', value: tokenAudience }
             { name: 'MODEL', value: model.name }
             { name: 'INTERVAL_SECONDS', value: '300' }
           ]
@@ -349,7 +408,7 @@ resource modelConnection 'Microsoft.CognitiveServices/accounts/projects/connecti
     #disable-next-line BCP036
     authType: 'ProjectManagedIdentity'
     #disable-next-line BCP037
-    audience: agentAudience
+    audience: tokenAudience
     isSharedToAll: true
     metadata: {
       deploymentInPath: 'false'
@@ -368,7 +427,7 @@ resource mcpConnection 'Microsoft.CognitiveServices/accounts/projects/connection
     #disable-next-line BCP036
     authType: 'AgenticIdentityToken' // the agent's own identity
     #disable-next-line BCP037
-    audience: agentAudience
+    audience: tokenAudience
     isSharedToAll: true
     metadata: { type: 'custom_MCP' }
   }
@@ -387,5 +446,7 @@ resource foundryUser 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (
 
 output projectEndpoint string = 'https://${foundry.properties.customSubDomainName}.services.ai.azure.com/api/projects/${project.name}'
 output foundryModel string = '${modelConnection.name}/${secondModel.name}'
+output tokenAudience string = tokenAudience
+output entraAppId string = gatewayApp.appId
 output gatewayUrl string = apim.properties.gatewayUrl
 output allowedFoundryAgentId string = foundryAgentId
