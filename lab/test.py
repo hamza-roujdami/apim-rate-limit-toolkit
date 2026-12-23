@@ -139,20 +139,31 @@ check(remaining == 9, f"Its tool calls also count for the REST API: {30 - 1 - re
 
 # ---- AI models ----
 question = {"model": "lab-model", "max_tokens": 400, "messages": [{"role": "user", "content": "Write 300 words about bridges."}]}
+PARALLEL = 3  # one at a time can take over a minute, and then the limit starts again
+
+
+def ask(api):
+    try:
+        return post(connect(), f"{api}/chat/completions", "app-b", question)
+    except OSError:  # slow model answer: its tokens still count, but we can't see how many
+        return None
+
+
 for api, limit in (("model-api", 2000), ("assistant-api", 5000)):
-    used, lost, blocked = 0, 0, None
-    for _ in range(19):  # stay below the call limit of 20
-        try:
-            status, headers, body = post(connection, f"{api}/chat/completions", "app-b", question)
-        except OSError:  # slow model answer: its tokens still count, but we can't see how many
-            connection, lost = connect(), lost + 1
-            continue
-        if status != 200:
-            blocked = status, json.loads(body).get("message", "")
+    used, lost, blocked, start = 0, 0, None, time.time()
+    for _ in range(6):  # 18 calls: stay below the call limit of 20
+        with ThreadPoolExecutor(PARALLEL) as pool:
+            replies = list(pool.map(ask, [api] * PARALLEL))
+        lost += replies.count(None)
+        for status, _headers, body in filter(None, replies):
+            if status == 200:
+                used += json.loads(body)["usage"]["total_tokens"]
+            else:
+                blocked = status, json.loads(body).get("message", "")
+        if blocked:
             break
-        used += json.loads(body)["usage"]["total_tokens"]
-    # The call that crosses the limit is still answered, so usage ends slightly above it.
-    ok = blocked is not None and blocked[0] == 429 and "Token limit" in blocked[1] and limit - 450 * lost <= used <= limit + 450
-    check(ok, f"Token limit of {limit} on {api}: blocked after {used} tokens")
+    # Calls already on their way when the limit is crossed are still answered, so usage ends above it.
+    ok = blocked is not None and blocked[0] == 429 and "Token limit" in blocked[1] and limit - 450 * lost <= used <= limit + 450 * PARALLEL
+    check(ok, f"Token limit of {limit} on {api}: blocked after {used} tokens in {time.time() - start:.0f} s")
 
 sys.exit(1 if failures else 0)

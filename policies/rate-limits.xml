@@ -25,10 +25,11 @@
     <set-variable name="rl-limit" value="@(int.Parse(((string)context.Variables["rl-match"]).Split('|')[0]))" />
     <choose>
         <when condition="@((int)context.Variables["rl-limit"] > 0)">
-            <!-- Each caller has its own counter per rule. Calls without a subscription share one counter per rule. -->
+            <!-- Each caller has its own counter per rule. Calls without a subscription share one counter per rule,
+                 unless an earlier policy puts the caller's ID, from a validated token, in the variable "rl-caller". -->
             <rate-limit-by-key calls="@((int)context.Variables["rl-limit"])"
                 renewal-period="60"
-                counter-key="@((context.Subscription?.Id ?? "no-subscription") + "|" + ((string)context.Variables["rl-match"]).Split('|')[1])"
+                counter-key="@((context.Subscription?.Id ?? context.Variables.GetValueOrDefault<string>("rl-caller", "no-subscription")) + "|" + ((string)context.Variables["rl-match"]).Split('|')[1])"
                 remaining-calls-header-name="X-RateLimit-Remaining"
                 total-calls-header-name="X-RateLimit-Limit" />
         </when>

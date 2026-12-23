@@ -8,14 +8,14 @@
         <!-- ===== EDIT HERE: copy this block for each model API that needs its own limit ===== -->
         <when condition="@(string.Equals(context.Api.Id, "model-api", StringComparison.OrdinalIgnoreCase))">
             <llm-token-limit tokens-per-minute="2000"
-                counter-key="@((context.Subscription?.Id ?? "no-subscription") + "|tokens|" + context.Api.Id)"
+                counter-key="@((context.Subscription?.Id ?? context.Variables.GetValueOrDefault<string>("rl-caller", "no-subscription")) + "|tokens|" + context.Api.Id)"
                 estimate-prompt-tokens="false"
                 remaining-tokens-header-name="X-TokenLimit-Remaining" />
         </when>
         <!-- ===== EDIT HERE: default for all other model APIs that include this fragment ===== -->
         <otherwise>
             <llm-token-limit tokens-per-minute="5000"
-                counter-key="@((context.Subscription?.Id ?? "no-subscription") + "|tokens|" + context.Api.Id)"
+                counter-key="@((context.Subscription?.Id ?? context.Variables.GetValueOrDefault<string>("rl-caller", "no-subscription")) + "|tokens|" + context.Api.Id)"
                 estimate-prompt-tokens="false"
                 remaining-tokens-header-name="X-TokenLimit-Remaining" />
         </otherwise>

@@ -4,17 +4,18 @@ Set rate limits in Azure API Management (APIM) without blocking real application
 
 > Community project. Not an official Microsoft product. Always test outside production first.
 
-It covers the three kinds of backend you usually find behind APIM:
+| | What it is for | What it changes |
+|---|---|---|
+| **[Part 1: Use it in your environment](#part-1-use-it-in-your-environment)** | Check, apply and watch limits on your own APIM | Nothing until you apply a policy yourself in step 2 |
+| **[Part 2: Try it in a lab](#part-2-try-it-in-a-lab)** (optional) | See it work with made-up APIs, AI models and agents | Creates a new resource group. Your APIM isn't touched |
 
-| Backend | What to limit | Check first | Apply |
-|---|---|---|---|
-| **REST APIs** | Calls | [`what-if.kql`](queries/what-if.kql) | [`rate-limits.xml`](policies/rate-limits.xml) |
-| **MCP servers** | Calls (every MCP message counts) | [`what-if.kql`](queries/what-if.kql) | [`rate-limits.xml`](policies/rate-limits.xml) |
-| **AI models** | Calls **and tokens** | [`what-if.kql`](queries/what-if.kql) and [`what-if-tokens.kql`](queries/what-if-tokens.kql) | [`rate-limits.xml`](policies/rate-limits.xml) and [`token-limits.xml`](policies/token-limits.xml) |
+You don't need the lab to use Part 1.
 
-Then use [`watch-429.kql`](queries/watch-429.kql) to see who is being blocked, for all three.
+---
 
-There is nothing to install. The queries are read-only and run in your own Log Analytics workspace.
+# Part 1: Use it in your environment
+
+You need the files in [`queries`](queries) and [`policies`](policies). There is nothing to install. The queries are read-only and run in your own Log Analytics workspace.
 
 ```
  1. CHECK                2. APPLY                     3. WATCH
@@ -25,13 +26,21 @@ There is nothing to install. The queries are read-only and run in your own Log A
        └──────────────── adjust the limits ◄───────────────┘
 ```
 
-## Before you start
+It covers the three kinds of backend you usually find behind APIM:
+
+| Backend | What to limit | Check first | Apply |
+|---|---|---|---|
+| **REST APIs** | Calls | [`what-if.kql`](queries/what-if.kql) | [`rate-limits.xml`](policies/rate-limits.xml) |
+| **MCP servers** | Calls (every MCP message counts) | [`what-if.kql`](queries/what-if.kql) | [`rate-limits.xml`](policies/rate-limits.xml) |
+| **AI models** | Calls **and tokens** | [`what-if.kql`](queries/what-if.kql) and [`what-if-tokens.kql`](queries/what-if-tokens.kql) | [`rate-limits.xml`](policies/rate-limits.xml) and [`token-limits.xml`](policies/token-limits.xml) |
+
+### Before you start
 
 - APIM gateway logs must go to Log Analytics, in **resource-specific** tables ([how to](https://learn.microsoft.com/azure/api-management/monitor-api-management)).
 - You need read access to that workspace, and permission to edit policies in APIM.
 - The Consumption tier isn't supported, because it doesn't have `rate-limit-by-key`.
 
-## Step 1: Check your limits against past traffic
+### Step 1: Check your limits against past traffic
 
 1. In the Azure portal, open your APIM instance and select **Monitoring > Logs**.
 2. Paste [`what-if.kql`](queries/what-if.kql).
@@ -52,7 +61,7 @@ Example result, with made-up data and a default limit of 20 (some columns left o
 
 A common starting point is 20 to 30% above the normal peak. Check that your backend can handle it too.
 
-## Step 2: Apply the limits
+### Step 2: Apply the limits
 
 1. In APIM, go to **APIs > Policy fragments > Create**. Name it `rate-limits`.
 2. Paste [`rate-limits.xml`](policies/rate-limits.xml) and enter the same limits in its `EDIT HERE` block.
@@ -68,12 +77,12 @@ A common starting point is 20 to 30% above the normal peak. Check that your back
 How it chooses a limit: operation first, then API, then the default. Only one limit from this fragment applies to each call.
 Rate limits you already have in other policies still apply too.
 
-## Step 3: Watch for blocked calls
+### Step 3: Watch for blocked calls
 
 Run [`watch-429.kql`](queries/watch-429.kql). It separates calls blocked by a rate limit, a token limit or the backend.
 To be notified, use it in an [Azure Monitor alert](https://learn.microsoft.com/azure/azure-monitor/alerts/alerts-create-log-alert-rule).
 
-## MCP servers
+### MCP servers
 
 The steps above already cover MCP servers. Three things are different:
 
@@ -83,7 +92,7 @@ The steps above already cover MCP servers. Three things are different:
 
 Use the **API ID** of the MCP server in the limits list, such as `docs-mcp`. This is simpler than the operation ID, which depends on the type of server (`postMcp` or `passThroughMcp` in our logs).
 
-## AI models
+### AI models
 
 Limit calls as above, then add a token limit, because one call can use 50 tokens or 50,000.
 
@@ -98,19 +107,101 @@ Limit calls as above, then add a token limit, because one call can use 50 tokens
 - **It works with** OpenAI Chat Completions and Responses, Google Vertex AI, and Anthropic Messages (v2 tiers only). We tested Chat Completions.
 - **Usage can go a little over the limit.** APIM only knows the tokens after the answer, so the call that crosses the limit still gets through. Many calls at the same time can go further over.
 
-## Good to know
+### Good to know
 
 - **Limits are per caller.** A caller is an APIM subscription. Apps that share a subscription share its limit.
 - **Calls without a subscription share one counter per rule,** so one busy app can block the others. Give each app its own subscription where you can.
+- **Agents that sign in with Microsoft Entra and no subscription** can still get their own counter. Check the token in the API's inbound policy, before `<base />`, and put the caller's ID in the variable `rl-caller`. For an example, see `agent-sign-in` in [`main.bicep`](lab/main.bicep). Only use an ID from a token you have validated. The queries can't tell these callers apart: they show them together as `no-subscription`, so `what-if.kql` may estimate too many blocked calls.
 - **APIs without `<base />` in their inbound policy skip this fragment.** The what-if query can't see this, so check those APIs one by one.
 - **Why not the simpler `rate-limit` policy?** APIM doesn't allow it at All APIs level, and it ignores calls without a subscription. Its limits also add up: in our test, a default of 20 blocked an API that had its own limit of 800.
 - **Rate limiting is never exact,** and the queries are estimates. They check every 60-second window in 10-second steps.
 - **Several regions or gateways?** Each one counts separately.
 - **Your exports may contain sensitive data.** Don't commit query results to Git.
 
-## What has been tested
+---
 
-Tested in December 2026 on a **classic Developer** instance with made-up APIs, a Foundry model (`gpt-4.1-mini`) and two MCP servers. **Not tested on the v2 tiers**, which [count calls differently](https://learn.microsoft.com/azure/api-management/api-management-sample-flexible-throttling), so test again there.
+# Part 2: Try it in a lab
+
+The lab is a small, separate example of a typical setup. Use it to see the limits work, or to test a change before you use it in your environment. Everything it needs is in [`lab`](lab), and it uses the same policy files as Part 1.
+
+### What the lab looks like
+
+```
+ CONSUMERS                    APIM                              BACKENDS
+ who calls                    the front door                    who answers
+
+ test.py ─────────────┐    ┌──────────────────────────┐    ┌──► REST APIs
+ plays two apps       │    │ 1. Who are you?          │    │    orders-api, reports-api
+ (subscription keys)  │    │    key or Entra identity │    │    (made-up answers)
+                      │    │                          │    │
+ agent.py ────────────┤    │ 2. Too many calls?       │    ├──► MCP servers
+ on Container Apps    ├───►│    ◄── RATE LIMIT        ├───►│    orders-mcp (from orders-api)
+ (Entra identity)     │    │                          │    │    docs-mcp (Microsoft Learn)
+                      │    │ 3. Too many tokens?      │    │
+ foundry_agent.py ────┘    │    ◄── TOKEN LIMIT       │    └──► AI models in Foundry
+ in Microsoft Foundry      │    (AI models only)      │         gpt-4.1-mini
+ (Entra identity)          │                          │         gpt-5.4-mini
+                           │ 4. Forward the call      │
+                           └────────────┬─────────────┘
+                                        │
+                                        ▼
+                           Over the limit? APIM answers
+                           "429: too many requests" and
+                           the backend is never called
+```
+
+| Consumer | What it does | What it calls through APIM |
+|---|---|---|
+| [`test.py`](lab/test.py) | Sends bursts of calls and checks which ones are blocked | All the lab APIs |
+| [`agent.py`](lab/agent.py) (Microsoft Agent Framework) | Asks a question every 5 minutes | `model-api`, `orders-mcp`, `reports-api` |
+| [`foundry_agent.py`](lab/foundry_agent.py) | Creates a Foundry agent and asks it a question | `assistant-api`, `orders-mcp` |
+
+The two agents use no keys. They sign in with Microsoft Entra, and APIM lists which agent may call which API. `agent.py` uses its managed identity. The Foundry agent uses its project's managed identity for the model, and its own agent identity for the MCP server.
+
+### Run it
+
+You need the Azure CLI, Python 3, and permission to create resources **and role assignments** in a **non-production** subscription, with quota for the two models. A new APIM instance usually takes 30 minutes or more. **The lab costs money until you delete it.**
+
+> The parts of this lab are tested, but we built it in stages. Creating all of it at once in an empty resource group isn't tested yet.
+
+**1. Create the lab** in a new resource group:
+
+```bash
+SUB=<azure-subscription-id>
+RG=rg-apim-ratelimit-lab
+ME=$(az ad signed-in-user show --query id -o tsv)
+
+az group create --subscription $SUB -n $RG -l uaenorth
+az deployment group create --subscription $SUB -g $RG -n lab -f lab/main.bicep -p userObjectId=$ME
+```
+
+**2. Test the limits.** This runs 16 checks:
+
+```bash
+python3 lab/test.py $SUB $RG
+```
+
+**3. Add the Foundry agent.** The first run creates it and prints its ID. Deploy again with that ID so that APIM accepts the agent, then run the script again:
+
+```bash
+python3 lab/foundry_agent.py $SUB $RG
+az deployment group create --subscription $SUB -g $RG -n lab -f lab/main.bicep -p userObjectId=$ME foundryAgentId=<id-from-the-script>
+python3 lab/foundry_agent.py $SUB $RG
+```
+
+**4. See the results in the logs.** Run the queries from Part 1 with the lab's APIM name. The first logs of a new workspace can take about 30 minutes.
+
+**5. Delete everything** when you're done:
+
+```bash
+az group delete --subscription $SUB -n $RG
+```
+
+To create the lab again soon after, use another resource group name. Azure keeps the names of deleted APIM and Foundry resources for a while.
+
+### What we tested, and the results
+
+Tested in December 2026 on a **classic Developer** instance with made-up APIs, two Foundry models (the limits with `gpt-4.1-mini`, the Foundry agent with `gpt-5.4-mini`) and two MCP servers. **Not tested on the v2 tiers**, which [count calls differently](https://learn.microsoft.com/azure/api-management/api-management-sample-flexible-throttling), so test again there.
 
 | Type | Test | Limit | Sent | Allowed |
 |---|---|---|---|---|
@@ -124,19 +215,14 @@ Tested in December 2026 on a **classic Developer** instance with made-up APIs, a
 | REST | API without `<base />` (known gap) | not applied | 40 | 40 |
 | MCP | External MCP server with its own limit | 10 | 14 | 10 |
 | MCP | MCP server built from a REST API (default) | 20 | 25 | 20 |
-| AI | Model with its own token limit | 2,000 tokens | until blocked | 2,270 tokens |
-| AI | Model with the default token limit | 5,000 tokens | until blocked | 5,305 tokens |
+| AI | Model with its own token limit | 2,000 tokens | until blocked | 2,284 tokens |
+| AI | Model with the default token limit | 5,000 tokens | until blocked | 5,730 tokens |
 
-For the REST and MCP tests where the limits applied, `what-if.kql` estimated the number of blocked calls exactly. The tests send short bursts. Real traffic is less regular, so expect differences.
+For the REST and MCP tests where the limits applied, `what-if.kql` estimated the number of blocked calls exactly, or within one call. The tests send short bursts. Real traffic is less regular, so expect differences.
 
-You can repeat the tests in your own **lab** subscription. This creates resources that cost money:
+With the agents, one question used 6 to 9 MCP calls. Each agent has its own limits: together they made 24 MCP calls in the same minute with a limit of 20, and none were blocked.
 
-```bash
-az group create -n rg-apim-ratelimit-lab -l uaenorth
-az deployment group create -g rg-apim-ratelimit-lab -n lab -f lab/main.bicep
-python lab/test.py <azure-subscription-id> rg-apim-ratelimit-lab
-az group delete -n rg-apim-ratelimit-lab      # when you're done
-```
+---
 
 ## Microsoft documentation
 

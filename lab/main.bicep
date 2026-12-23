@@ -5,6 +5,14 @@ param location string = resourceGroup().location
 param publisherEmail string = 'lab@example.com'
 param modelName string = 'gpt-4.1-mini'
 param modelVersion string = '2025-04-14'
+param secondModelName string = 'gpt-5.4-mini'
+param secondModelVersion string = '2026-03-17'
+
+@description('Your Entra object ID. Gives you the Foundry User role, needed to create the Foundry agent.')
+param userObjectId string = ''
+
+@description('Object ID of the Foundry agent. foundry_agent.py prints it after it creates the agent.')
+param foundryAgentId string = ''
 
 var suffix = uniqueString(resourceGroup().id)
 
@@ -59,20 +67,26 @@ resource globalPolicy 'Microsoft.ApiManagement/service/policies@2024-05-01' = {
 
 // ---- Made-up APIs. APIM answers most of them itself, so no backend is needed. ----
 var apis = [
-  { id: 'orders-api', operations: [ 'list-orders', 'get-order', 'get-invoice' ], key: true, base: true, status: 200 }
+  { id: 'orders-api', operations: [ 'list-orders', 'get-order', 'get-invoice' ], key: false, base: true, status: 200 }
   { id: 'Chat-API', operations: [ 'chat-completions' ], key: true, base: true, status: 200 } // different case from the limits list
-  { id: 'reports-api', operations: [ 'get-report' ], key: true, base: true, status: 200 } // not in the limits list: default applies
+  { id: 'reports-api', operations: [ 'get-report' ], key: false, base: true, status: 200 } // not in the limits list: default applies
   { id: 'open-api', operations: [ 'get-item' ], key: false, base: true, status: 200 } // no subscription key needed
   { id: 'status-api', operations: [ 'get-status' ], key: false, base: true, status: 200 } // exempt
   { id: 'nobase-api', operations: [ 'get-item' ], key: true, base: false, status: 200 } // missing <base />: skips All APIs policy
   { id: 'busy-backend', operations: [ 'get-item' ], key: false, base: false, status: 429 } // plays an overloaded backend
 ]
+// Made-up answers for the two APIs that the agents use.
+var answers = {
+  'orders-api': '{"orderId":"ORD-1001","status":"shipped","trackingCode":"TRK-7731"}'
+  'reports-api': '{"report":"daily-orders","orders":42,"late":3}'
+}
 var operations = flatten(map(apis, a => map(a.operations, o => { api: a.id, op: o })))
 
 resource api 'Microsoft.ApiManagement/service/apis@2024-05-01' = [for a in apis: {
   parent: apim
   name: a.id
   properties: { displayName: a.id, path: a.id, protocols: [ 'https' ], subscriptionRequired: a.key }
+  dependsOn: [ signInFragment ] // never leave an API open without the sign-in check
 }]
 
 resource operation 'Microsoft.ApiManagement/service/apis/operations@2024-05-01' = [for o in operations: {
@@ -86,8 +100,9 @@ resource apiPolicy 'Microsoft.ApiManagement/service/apis/policies@2024-05-01' = 
   name: 'policy'
   properties: {
     format: 'rawxml'
-    value: '<policies><inbound>${a.base ? '<base />' : ''}<return-response><set-status code="${a.status}" reason="Lab" /></return-response></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+    value: '<policies><inbound>${contains(answers, a.id) ? '<set-variable name="allowed-agents" value="${allowedAgents[a.id]}" /><include-fragment fragment-id="agent-sign-in" />' : ''}${a.base ? '<base />' : ''}<return-response><set-status code="${a.status}" reason="Lab" />${contains(answers, a.id) ? '<set-header name="Content-Type" exists-action="override"><value>application/json</value></set-header><set-body>${answers[a.id]}</set-body>' : ''}</return-response></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
   }
+  dependsOn: [ signInFragment ]
 }]
 
 // A real backend call that returns 429, to tell backend 429s from APIM 429s.
@@ -114,7 +129,8 @@ resource foundry 'Microsoft.CognitiveServices/accounts@2025-06-01' = {
   location: location
   kind: 'AIServices'
   sku: { name: 'S0' }
-  properties: { customSubDomainName: 'fdy-ratelimit-${suffix}', publicNetworkAccess: 'Enabled', disableLocalAuth: true }
+  identity: { type: 'SystemAssigned' }
+  properties: { customSubDomainName: 'fdy-ratelimit-${suffix}', publicNetworkAccess: 'Enabled', disableLocalAuth: true, allowProjectManagement: true }
 }
 
 resource model 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = {
@@ -124,7 +140,15 @@ resource model 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = {
   properties: { model: { format: 'OpenAI', name: modelName, version: modelVersion } }
 }
 
-// APIM calls the model with its managed identity (Cognitive Services OpenAI User).
+resource secondModel 'Microsoft.CognitiveServices/accounts/deployments@2025-06-01' = {
+  parent: foundry
+  name: 'lab-model-2'
+  sku: { name: 'GlobalStandard', capacity: 50 }
+  properties: { model: { format: 'OpenAI', name: secondModelName, version: secondModelVersion } }
+  dependsOn: [ model ]
+}
+
+// APIM calls the models with its managed identity (Cognitive Services OpenAI User).
 resource modelAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: foundry
   name: guid(foundry.id, apim.id, 'openai-user')
@@ -146,7 +170,8 @@ var modelApis = [ 'model-api', 'assistant-api' ] // own token limit, default tok
 resource modelApi 'Microsoft.ApiManagement/service/apis@2024-05-01' = [for id in modelApis: {
   parent: apim
   name: id
-  properties: { displayName: id, path: id, protocols: [ 'https' ], subscriptionRequired: true, serviceUrl: '${foundry.properties.endpoint}openai/v1' }
+  properties: { displayName: id, path: id, protocols: [ 'https' ], subscriptionRequired: false, serviceUrl: '${foundry.properties.endpoint}openai/v1' }
+  dependsOn: [ signInFragment ]
 }]
 
 resource chatOperation 'Microsoft.ApiManagement/service/apis/operations@2024-05-01' = [for (id, i) in modelApis: {
@@ -160,9 +185,9 @@ resource modelPolicy 'Microsoft.ApiManagement/service/apis/policies@2024-05-01' 
   name: 'policy'
   properties: {
     format: 'rawxml'
-    value: '<policies><inbound><base /><include-fragment fragment-id="token-limits" /><authentication-managed-identity resource="https://cognitiveservices.azure.com" /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+    value: '<policies><inbound><set-variable name="allowed-agents" value="${allowedAgents[id]}" /><include-fragment fragment-id="agent-sign-in" /><base /><include-fragment fragment-id="token-limits" /><authentication-managed-identity resource="https://cognitiveservices.azure.com" /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
   }
-  dependsOn: [ tokenFragment ]
+  dependsOn: [ tokenFragment, signInFragment ]
 }]
 
 // Log token counts only. Prompts and answers are not logged.
@@ -191,11 +216,21 @@ resource ordersMcp 'Microsoft.ApiManagement/service/apis@2025-09-01-preview' = {
     displayName: 'orders-mcp'
     path: 'orders-mcp'
     protocols: [ 'https' ]
-    subscriptionRequired: true
+    subscriptionRequired: false
     #disable-next-line BCP037
     mcpTools: [ { name: 'get_order', description: 'Get an order', operationId: '${apim.id}/apis/orders-api/operations/get-order' } ]
   }
-  dependsOn: [ operation ]
+  dependsOn: [ operation, signInFragment ]
+}
+
+resource ordersMcpPolicy 'Microsoft.ApiManagement/service/apis/policies@2025-09-01-preview' = {
+  parent: ordersMcp
+  name: 'policy'
+  properties: {
+    format: 'rawxml'
+    value: '<policies><inbound><set-variable name="allowed-agents" value="${allowedAgents['orders-mcp']}" /><include-fragment fragment-id="agent-sign-in" /><base /></inbound><backend><base /></backend><outbound><base /></outbound><on-error><base /></on-error></policies>'
+  }
+  dependsOn: [ signInFragment ]
 }
 
 resource docsBackend 'Microsoft.ApiManagement/service/backends@2025-09-01-preview' = {
@@ -218,3 +253,139 @@ resource docsMcp 'Microsoft.ApiManagement/service/apis@2025-09-01-preview' = {
     mcpProperties: { transportType: 'streamable' }
   }
 }
+
+// ---- Agents: both sign in to APIM with Entra identities. No keys. ----
+// 1. Agent Framework agent on Container Apps: model-api + orders-mcp + reports-api
+// 2. Foundry agent (created by foundry_agent.py): assistant-api + orders-mcp
+var agentAudience = 'https://cognitiveservices.azure.com'
+
+// Who may call each API without a subscription key. orders-api is here because orders-mcp calls it with the agent's token.
+var ordersAgents = join(filter([ agentApp.identity.principalId, foundryAgentId ], id => !empty(id)), ',')
+var allowedAgents = {
+  'model-api': agentApp.identity.principalId
+  'reports-api': agentApp.identity.principalId
+  'orders-mcp': ordersAgents
+  'orders-api': ordersAgents
+  'assistant-api': project.identity.principalId // Foundry calls models with the project's identity
+}
+
+// Checks the token, then the list above, then gives each agent its own limit counter (rl-caller).
+resource signInFragment 'Microsoft.ApiManagement/service/policyFragments@2024-05-01' = {
+  parent: apim
+  name: 'agent-sign-in'
+  properties: {
+    format: 'rawxml'
+    value: replace(replace('''<fragment>
+  <choose>
+    <when condition="@(context.Subscription == null)">
+      <validate-azure-ad-token tenant-id="TENANT" failed-validation-httpcode="401" output-token-variable-name="agent-token">
+        <audiences><audience>AUDIENCE</audience></audiences>
+      </validate-azure-ad-token>
+      <set-variable name="rl-caller" value="@(((Jwt)context.Variables["agent-token"]).Claims.GetValueOrDefault("oid", "unknown"))" />
+      <choose>
+        <when condition="@(!((string)context.Variables["allowed-agents"]).Split(',').Contains((string)context.Variables["rl-caller"]))">
+          <return-response><set-status code="403" reason="Agent not allowed" /></return-response>
+        </when>
+      </choose>
+    </when>
+  </choose>
+</fragment>''', 'TENANT', tenant().tenantId), 'AUDIENCE', agentAudience)
+  }
+}
+
+resource agentEnv 'Microsoft.App/managedEnvironments@2024-03-01' = {
+  name: 'cae-ratelimit-${suffix}'
+  location: location
+  properties: {
+    appLogsConfiguration: {
+      destination: 'log-analytics'
+      logAnalyticsConfiguration: { customerId: logs.properties.customerId, sharedKey: logs.listKeys().primarySharedKey }
+    }
+  }
+}
+
+// Installs its packages at start, so no container registry is needed. Fine for a lab, not for production.
+resource agentApp 'Microsoft.App/containerApps@2024-03-01' = {
+  name: 'ca-orders-agent'
+  location: location
+  identity: { type: 'SystemAssigned' }
+  properties: {
+    managedEnvironmentId: agentEnv.id
+    template: {
+      containers: [
+        {
+          name: 'agent'
+          image: 'docker.io/library/python:3.13-slim'
+          command: [ 'sh', '-c', 'pip install -q --no-cache-dir --root-user-action=ignore agent-framework-core==1.29.0 agent-framework-openai==1.19.1 mcp==2.3.0 \'tenacity>=9.1.4,<10\' azure-identity && echo "$AGENT_CODE" | base64 -d > /tmp/agent.py && exec python -u /tmp/agent.py' ]
+          resources: { cpu: json('0.25'), memory: '0.5Gi' }
+          env: [
+            { name: 'AGENT_CODE', value: loadFileAsBase64('agent.py') }
+            { name: 'APIM_URL', value: apim.properties.gatewayUrl }
+            { name: 'MODEL', value: model.name }
+            { name: 'INTERVAL_SECONDS', value: '300' }
+          ]
+        }
+      ]
+      scale: { minReplicas: 1, maxReplicas: 1 }
+    }
+  }
+}
+
+resource project 'Microsoft.CognitiveServices/accounts/projects@2025-06-01' = {
+  parent: foundry
+  name: 'agents'
+  location: location
+  identity: { type: 'SystemAssigned' }
+  properties: { displayName: 'Rate limit lab agents' }
+  dependsOn: [ secondModel ]
+}
+
+resource modelConnection 'Microsoft.CognitiveServices/accounts/projects/connections@2025-04-01-preview' = {
+  parent: project
+  name: 'apim-models'
+  properties: {
+    category: 'ApiManagement'
+    target: '${apim.properties.gatewayUrl}/assistant-api'
+    #disable-next-line BCP036
+    authType: 'ProjectManagedIdentity'
+    #disable-next-line BCP037
+    audience: agentAudience
+    isSharedToAll: true
+    metadata: {
+      deploymentInPath: 'false'
+      models: string([ { name: secondModel.name, properties: { model: { name: secondModelName, version: secondModelVersion, format: 'OpenAI' } } } ])
+    }
+  }
+}
+
+resource mcpConnection 'Microsoft.CognitiveServices/accounts/projects/connections@2025-04-01-preview' = {
+  parent: project
+  name: 'apim-orders-mcp'
+  properties: {
+    #disable-next-line BCP036
+    category: 'RemoteTool'
+    target: '${apim.properties.gatewayUrl}/orders-mcp/mcp'
+    #disable-next-line BCP036
+    authType: 'AgenticIdentityToken' // the agent's own identity
+    #disable-next-line BCP037
+    audience: agentAudience
+    isSharedToAll: true
+    metadata: { type: 'custom_MCP' }
+  }
+  dependsOn: [ modelConnection ]
+}
+
+resource foundryUser 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(userObjectId)) {
+  scope: foundry
+  name: guid(foundry.id, userObjectId, 'foundry-user')
+  properties: {
+    principalId: userObjectId
+    principalType: 'User'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '53ca6127-db72-4b80-b1b0-d745d6d5456d')
+  }
+}
+
+output projectEndpoint string = 'https://${foundry.properties.customSubDomainName}.services.ai.azure.com/api/projects/${project.name}'
+output foundryModel string = '${modelConnection.name}/${secondModel.name}'
+output gatewayUrl string = apim.properties.gatewayUrl
+output allowedFoundryAgentId string = foundryAgentId
