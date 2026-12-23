@@ -1,21 +1,44 @@
 # APIM Rate Limit Toolkit
 
-Set rate limits in Azure API Management (APIM) without blocking real applications by mistake.
+**Set rate limits in Azure API Management (APIM) without blocking real applications by mistake.**
+
+A rate limit protects your backends from too many calls: a busy app, a script with a bug, or an AI agent stuck in a loop. But if the limit is too low, you block the people and applications that depend on you. It's hard to know the right number before you try it.
+
+This toolkit helps you choose with your own data:
+
+1. **Check:** see which of your past calls a limit would have blocked, before you apply anything.
+2. **Apply:** use one policy with a default limit, plus exceptions for the APIs that need more or less.
+3. **Watch:** see who is being blocked, and why.
+
+It works for **REST APIs, MCP servers and AI models**, and there is nothing to install.
 
 > Community project. Not an official Microsoft product. Always test outside production first.
 
-| | What it is for | What it changes |
-|---|---|---|
-| **[Part 1: Use it in your environment](#part-1-use-it-in-your-environment)** | Check, apply and watch limits on your own APIM | Nothing until you apply a policy yourself in step 2 |
-| **[Part 2: Try it in a lab](#part-2-try-it-in-a-lab)** (optional) | See it work with made-up APIs, AI models and agents | Creates a new resource group. Your APIM isn't touched |
+## Contents
 
-You don't need the lab to use Part 1.
+**[Part 1: Use it in your environment](#part-1-use-it-in-your-environment)**: check, apply and watch limits on your own APIM. Nothing changes until you apply a policy yourself in step 2.
+
+- [Before you start](#before-you-start)
+- [Step 1: Check your limits against past traffic](#step-1-check-your-limits-against-past-traffic)
+- [Step 2: Apply the limits](#step-2-apply-the-limits)
+- [Step 3: Watch for blocked calls](#step-3-watch-for-blocked-calls)
+- [MCP servers](#mcp-servers)
+- [AI models](#ai-models)
+- [Good to know](#good-to-know)
+
+**[Part 2: Try it in a lab](#part-2-try-it-in-a-lab)** (optional): see it work with made-up APIs, AI models and agents, in a new resource group. You don't need it to use Part 1.
+
+- [What the lab looks like](#what-the-lab-looks-like)
+- [Run it](#run-it)
+- [What we tested, and the results](#what-we-tested-and-the-results)
+
+[Microsoft documentation](#microsoft-documentation) · [License](#license)
 
 ---
 
 # Part 1: Use it in your environment
 
-You need the files in [`queries`](queries) and [`policies`](policies). There is nothing to install. The queries are read-only and run in your own Log Analytics workspace.
+You need the files in [`queries`](queries) and [`policies`](policies). The queries are read-only and run in your own Log Analytics workspace.
 
 ```
  1. CHECK                2. APPLY                     3. WATCH
