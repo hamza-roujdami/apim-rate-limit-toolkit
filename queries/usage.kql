@@ -1,0 +1,50 @@
+// Usage: who calls what, how much, and which limit would fit?
+// Read-only. Run it first, in the Log Analytics workspace that receives your APIM gateway logs.
+// ===== EDIT HERE =====
+let apimName = "my-apim-name";      // one APIM instance at a time
+let lookback = 30d;
+let headroom = 25;                  // percent to add above the busiest minute
+// =====================
+let calls = ApiManagementGatewayLogs
+| where TimeGenerated > ago(lookback)
+| where _ResourceId endswith strcat("/service/", tolower(apimName))
+| where isnotempty(ApiId) and LastErrorReason != "OperationNotFound"
+| extend Rule = tolower(strcat(ApiId, "/", OperationId)),
+         Caller = iff(isempty(ApimSubscriptionId), "no-subscription", ApimSubscriptionId),
+         // A missing or invalid key is rejected before any limit runs, so it doesn't count towards the peak.
+         BadKey = LastErrorReason in ("SubscriptionKeyNotFound", "SubscriptionKeyInvalid"),
+         // Calls already blocked by a rate or token limit are real demand, not failures.
+         IsFailure = ResponseCode >= 400 and LastErrorReason !in ("RateLimitExceeded", "OpenAITokenLimitExceeded")
+| summarize Calls = count(), Counted = countif(not(BadKey)), Failed = countif(IsFailure)
+    by Rule, Caller, Slot = bin(TimeGenerated, 10s);
+let allCalls = toscalar(calls | summarize sum(Calls));
+calls
+// Look at 60-second windows starting every 10 seconds, so a burst across two clock minutes isn't missed.
+| mv-expand Offset = range(0, 50, 10) to typeof(long)
+| summarize Calls = sum(Calls), Counted = sum(Counted), Failed = sum(Failed)
+    by Rule, Caller, Offset, Window = bin(Slot + Offset * 1s, 1m)
+| summarize TotalCalls = sum(Calls), FailedCalls = sum(Failed),
+            P50 = percentile(Counted, 50), P99 = percentile(Counted, 99), Peak = max(Counted)
+    by Rule, Caller, Offset
+| summarize TotalCalls = max(TotalCalls), FailedCalls = max(FailedCalls),
+            TypicalPerMinute = max(P50), P99PerMinute = max(P99), PeakPerMinute = max(Peak)
+    by Rule, Caller
+| extend SharePercent = round(100.0 * TotalCalls / allCalls, 1),
+         FailedPercent = round(100.0 * FailedCalls / TotalCalls, 1)
+// The limit is the same for every caller of an operation, so it has to fit the busiest healthy one.
+| join kind=leftouter (
+    calls
+    | summarize Calls = sum(Calls), Failed = sum(Failed) by Rule, Caller
+    | where Failed * 2 < Calls
+    | project Rule, Caller, Healthy = true
+  ) on Rule, Caller
+| project-away Rule1, Caller1
+| as hint.materialized=true rows
+| join kind=leftouter (rows | where Healthy | summarize BusiestCaller = max(PeakPerMinute) by Rule) on Rule
+| extend SuggestedLimit = iff(isnull(BusiestCaller), long(null), tolong(ceiling(BusiestCaller * (100 + headroom) / 100.0 / 5) * 5))
+| extend Note = case(FailedPercent >= 50, "Fix errors first",
+                     PeakPerMinute >= 20 and PeakPerMinute > 3 * P99PerMinute, "Unusual peak: check it first",
+                     Caller == "no-subscription", "Unknown callers share one limit",
+                     "")
+| project Rule, Caller, SuggestedLimit, Note, TypicalPerMinute, P99PerMinute, PeakPerMinute, SharePercent, TotalCalls, FailedPercent
+| order by TotalCalls desc

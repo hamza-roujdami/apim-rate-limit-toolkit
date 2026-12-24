@@ -4,178 +4,112 @@
 
 **Set rate limits in Azure API Management (APIM) without blocking real applications by mistake.**
 
-A rate limit protects your backends from too many calls: a busy app, a script with a bug, or an AI agent stuck in a loop. But if the limit is too low, you block the people and applications that depend on you. It's hard to know the right number before you try it.
+A rate limit protects your backends from too many calls: a busy app, a script with a bug, or an AI agent stuck in a loop. If the limit is too low, it blocks the applications you want to protect. This toolkit helps you choose the right numbers from your own logs, for **REST APIs, MCP servers and AI models**.
 
-This toolkit helps you choose with your own data:
+| Step | Question | File |
+|---|---|---|
+| **1. Measure** | Who calls what, and which limit would fit? | [`usage.kql`](queries/usage.kql) |
+| **2. Check** | Which past calls would these limits have blocked? | [`what-if.kql`](queries/what-if.kql) |
+| **3. Apply** | How do I set them? | [`rate-limits.xml`](policies/rate-limits.xml) |
+| **4. Watch** | Who is blocked, and by what? | [`watch-429.kql`](queries/watch-429.kql) |
 
-1. **Check:** see which of your past calls a limit would have blocked, before you apply anything.
-2. **Apply:** use one policy with a default limit, plus exceptions for the APIs that need more or less.
-3. **Watch:** see who is being blocked, and why.
+There is nothing to install. The queries only read logs, and nothing changes until you apply the policy yourself in step 3.
 
-It works for **REST APIs, MCP servers and AI models**, and there is nothing to install.
-
-## Contents
-
-**[Part 1: Use it in your environment](#part-1-use-it-in-your-environment)**: check, apply and watch limits on your own APIM. Nothing changes until you apply a policy yourself in step 2.
-
-- [Before you start](#before-you-start)
-- [Step 1: Check your limits against past traffic](#step-1-check-your-limits-against-past-traffic)
-- [Step 2: Apply the limits](#step-2-apply-the-limits)
-- [Step 3: Watch for blocked calls](#step-3-watch-for-blocked-calls)
-- [MCP servers](#mcp-servers)
-- [AI models](#ai-models)
-- [Good to know](#good-to-know)
-
-**[Part 2: Try it in a lab](#part-2-try-it-in-a-lab)** (optional): what we tested, and where to find the lab.
-
-[Microsoft documentation](#microsoft-documentation) · [License](#license)
-
----
-
-# Part 1: Use it in your environment
-
-You need the files in [`queries`](queries) and [`policies`](policies). The queries are read-only and run in your own Log Analytics workspace.
-
-```
- 1. CHECK                2. APPLY                     3. WATCH
- what-if.kql      ──►    rate-limits.xml       ──►    watch-429.kql
- which calls would       one default limit,           who is blocked,
- be blocked?             plus exceptions              and by what?
-       ▲                                                   │
-       └──────────────── adjust the limits ◄───────────────┘
-```
-
-It covers the three kinds of backend you usually find behind APIM:
-
-| Backend | What to limit | Check first | Apply |
-|---|---|---|---|
-| **REST APIs** | Calls | [`what-if.kql`](queries/what-if.kql) | [`rate-limits.xml`](policies/rate-limits.xml) |
-| **MCP servers** | Calls (every MCP message counts) | [`what-if.kql`](queries/what-if.kql) | [`rate-limits.xml`](policies/rate-limits.xml) |
-| **AI models** | Calls **and tokens** | [`what-if.kql`](queries/what-if.kql) and [`what-if-tokens.kql`](queries/what-if-tokens.kql) | [`rate-limits.xml`](policies/rate-limits.xml) and [`token-limits.xml`](policies/token-limits.xml) |
-
-### Before you start
+## Before you start
 
 - APIM gateway logs must go to Log Analytics, in **resource-specific** tables ([how to](https://learn.microsoft.com/azure/api-management/monitor-api-management)).
 - You need read access to that workspace, and permission to edit policies in APIM.
 - The Consumption tier isn't supported, because it doesn't have `rate-limit-by-key`.
 
-### Step 1: Check your limits against past traffic
+To run a query, open your APIM instance in the Azure portal, select **Monitoring > Logs**, paste the file and edit the block marked `EDIT HERE`. If it's slow, start with `7d`.
 
-1. In the Azure portal, open your APIM instance and select **Monitoring > Logs**.
-2. Paste [`what-if.kql`](queries/what-if.kql).
-3. Edit the block marked `EDIT HERE`: your APIM name, the default limit and your exceptions.
-4. Run it, and adjust the limits until you're happy with the result. If it's slow, start with `7d`.
+## Step 1: Measure
 
-Example result, with made-up data and a default limit of 20 (some columns left out):
+Run [`usage.kql`](queries/usage.kql). Example, with made-up data (some columns left out):
+
+| Rule | Caller | SuggestedLimit | Note | PeakPerMinute | SharePercent | FailedPercent |
+|---|---|---|---|---|---|---|
+| records-api/get-records | sync-job | 300 | | 240 | 71.2 | 0 |
+| orders-api/list-orders | mobile-app | 60 | | 45 | 12.4 | 0.3 |
+| billing-api/get-bill | web-shop | | Fix errors first | 6 | 1.8 | 100 |
+
+- **SuggestedLimit** is the busiest minute of any caller, plus 25%. It's a starting point: also check what your backend can handle.
+- **A very busy caller** isn't always a good one. Ask the owner if the volume is expected before you make room for it.
+- **Fix errors first:** at least half of the calls fail. Fix the cause before you choose a limit.
+
+## Step 2: Check
+
+Put your default limit and your exceptions in [`what-if.kql`](queries/what-if.kql) and run it. Example with a default of 20:
 
 | Result | Rule | Source | Caller | Limit | PeakPerMinute | BlockedPercent |
 |---|---|---|---|---|---|---|
-| Would block calls | catalog-api | Default | web-shop | 20 | 75 | 41.3 |
-| Fix errors first | billing-api | Default | no-subscription | 20 | 4 | 0 |
-| OK | orders-api/list-orders | Operation | mobile-app | 60 | 41 | 0 |
+| Would block calls | records-api | Default | sync-job | 20 | 240 | 89.6 |
+| OK | orders-api/list-orders | Operation | mobile-app | 60 | 45 | 0 |
 
-- **Would block calls:** raise the limit, or confirm that this traffic should be blocked.
-- **Fix errors first:** at least half of the calls fail. Fix the cause before choosing a limit.
-- **Source = Default:** you haven't listed this API, so it gets the default limit.
+**Source = Default** means that you haven't listed this API. Change the limits until every blocked call in the result is one you want to block.
 
-A common starting point is 20 to 30% above the normal peak. Check that your backend can handle it too.
-
-### Step 2: Apply the limits
+## Step 3: Apply
 
 1. In APIM, go to **APIs > Policy fragments > Create**. Name it `rate-limits`.
-2. Paste [`rate-limits.xml`](policies/rate-limits.xml) and enter the same limits in its `EDIT HERE` block.
+2. Paste [`rate-limits.xml`](policies/rate-limits.xml) and enter the limits from step 2 in its `EDIT HERE` block.
 3. Go to **APIs > All APIs** and open the policy editor. **Save a copy of the current policy.**
-4. Add this one line inside `<inbound>`. Keep everything else as it is, and don't add `<base />` (APIM doesn't allow it at this level):
+4. Add this line inside `<inbound>`. Keep the rest as it is, and don't add `<base />` (APIM doesn't allow it at this level):
 
    ```xml
    <include-fragment fragment-id="rate-limits" />
    ```
 
-**To undo it,** remove that line and save.
+The limit of the operation is used first, then the limit of the API, then the default. **To undo it,** remove the line and save.
 
-How it chooses a limit: operation first, then API, then the default. Only one limit from this fragment applies to each call.
-Rate limits you already have in other policies still apply too.
+## Step 4: Watch
 
-### Step 3: Watch for blocked calls
+Run [`watch-429.kql`](queries/watch-429.kql). It separates calls blocked by a rate limit, by a token limit and by the backend. To be notified, use it in an [Azure Monitor alert](https://learn.microsoft.com/azure/azure-monitor/alerts/alerts-create-log-alert-rule).
 
-Run [`watch-429.kql`](queries/watch-429.kql). It separates calls blocked by a rate limit, a token limit or the backend.
-To be notified, use it in an [Azure Monitor alert](https://learn.microsoft.com/azure/azure-monitor/alerts/alerts-create-log-alert-rule).
+## Roll out safely
 
-### MCP servers
+Do one environment at a time. Each one has its own traffic, so repeat steps 1 and 2 with its own logs.
 
-The steps above already cover MCP servers. Three things are different:
+| | Development | Test (UAT) | Production |
+|---|---|---|---|
+| **Before** | Steps 1 and 2. Owners agree with the limits of their APIs. | Steps 1 and 2 again | Steps 1 and 2 again, on at least 30 days |
+| **Check** | APIs that [skip the limits](docs/details.md#known-gaps) | Apps wait and try again after a 429 | A person is ready to undo it, and an alert is on |
+| **Apply** | Any time | Agreed window | Agreed window, at a quiet time |
+| **Watch** | A few days | At least one normal week | Closely on the first day, then every week |
+| **Undo if** | An app you didn't expect is blocked | Same | Same |
 
-- **Every message counts, not only tool calls.** In our test, connecting and listing the tools used 3 calls before any tool ran. Don't set the limit too low.
-- **A tool built from a REST API counts twice:** once for the MCP server and once for the REST API. Check both limits.
-- **If the REST API behind a tool is blocked, the agent may not notice.** In our test it got a normal answer (HTTP 200) with the 429 message as text. Keep the MCP server's limit below the REST API's limit, so the agent gets a clear 429.
+## What your applications should do
 
-Use the **API ID** of the MCP server in the limits list, such as `docs-mcp`. This is simpler than the operation ID, which depends on the type of server (`postMcp` or `passThroughMcp` in our logs).
+A rate limit is a safety net. Applications should rarely reach it:
 
-### AI models
+- **After a 429, wait** for the number of seconds in the `Retry-After` header, then try again. Retrying at once only creates more calls.
+- **Make fewer calls:** keep recent answers for a short time, and don't repeat the same request.
+- **Use one key per application.** If many people use the application, it should also limit each of them, because APIM sees only one caller.
 
-Limit calls as above, then add a token limit, because one call can use 50 tokens or 50,000.
+## MCP servers
 
-1. **Turn on token logs.** In APIM, go to **Monitoring > Diagnostic settings** and select **Logs related to generative AI gateway**. Then open the model API's **Settings > Diagnostic Logs > Azure Monitor** and enable **Log LLM messages**. Leave **Log prompts** and **Log completions** off, because they can contain sensitive data ([how to](https://learn.microsoft.com/azure/api-management/api-management-howto-llm-logs)).
-2. **Check.** After a few days of normal traffic, run [`what-if-tokens.kql`](queries/what-if-tokens.kql) with your proposed limits. Do this before you apply them: blocked calls use no tokens, so they don't show up later.
-3. **Apply.** Create a policy fragment named `token-limits` from [`token-limits.xml`](policies/token-limits.xml). In **each model API**, add this line inside `<inbound>`, after `<base />`:
+The same four steps apply. In the limits list, use the **API ID** of the MCP server, such as `docs-mcp`.
+
+- **Every message counts, not only tool calls.** Connecting and listing the tools used 3 calls in our test.
+- **A tool built from a REST API counts twice:** for the MCP server and for the REST API. Keep the limit of the MCP server the lower of the two, so the agent gets a clear 429.
+
+## AI models
+
+Limit the calls as above. Then add a token limit, because one call can use 50 tokens or 50,000.
+
+1. [Turn on token logs](docs/details.md#turn-on-token-logs), and wait for a few days of normal traffic.
+2. Run [`what-if-tokens.kql`](queries/what-if-tokens.kql) with your token limits, **before** you apply them.
+3. Create a fragment named `token-limits` from [`token-limits.xml`](policies/token-limits.xml). In **each model API**, add this line inside `<inbound>`, after `<base />`:
 
    ```xml
    <include-fragment fragment-id="token-limits" />
    ```
 
-- **It works with** OpenAI Chat Completions and Responses, Google Vertex AI, and Anthropic Messages (v2 tiers only). We tested Chat Completions.
-- **Usage can go a little over the limit.** APIM only knows the tokens after the answer, so the call that crosses the limit still gets through. Many calls at the same time can go further over.
+It works with OpenAI Chat Completions and Responses, Google Vertex AI, and Anthropic Messages (v2 tiers only). We tested Chat Completions.
 
-### Good to know
+## More
 
-- **Limits are per caller.** A caller is an APIM subscription. Apps that share a subscription share its limit.
-- **Calls without a subscription share one counter per rule,** so one busy app can block the others. Give each app its own subscription where you can.
-- **Agents that sign in with Microsoft Entra and no subscription** can still get their own counter. Check the token in the API's inbound policy, before `<base />`, and put the caller's ID in the variable `rl-caller`. For an example, see [`sign-in.xml`](https://github.com/hamza-roujdami/azure-apim-blueprint/blob/main/policies/sign-in.xml). Only use an ID from a token you have validated. The queries can't tell these callers apart: they show them together as `no-subscription`, so `what-if.kql` may estimate too many blocked calls. The blueprint shows [a way to log their names](https://github.com/hamza-roujdami/azure-apim-blueprint#what-happened).
-- **APIs without `<base />` in their inbound policy skip this fragment.** The what-if query can't see this, so check those APIs one by one.
-- **Why not the simpler `rate-limit` policy?** APIM doesn't allow it at All APIs level, and it ignores calls without a subscription. Its limits also add up: in our test, a default of 20 blocked an API that had its own limit of 800.
-- **Rate limiting is never exact,** and the queries are estimates. They check every 60-second window in 10-second steps.
-- **APIM passes the caller's subscription key on to the backend by default.** If the backend shouldn't see it, remove the header at the end of `<inbound>` ([how to](https://learn.microsoft.com/azure/api-management/api-management-subscriptions#use-a-subscription-key)).
-- **Several regions or gateways?** Each one counts separately.
-- **Your exports may contain sensitive data.** Don't commit query results to Git.
+- [Details](docs/details.md): how it follows Microsoft's guidance, known gaps, callers without a subscription, and test results.
 
----
+Query results can contain sensitive data. Don't commit them to Git.
 
-# Part 2: Try it in a lab
-
-The lab is now in its own repo: **[Azure APIM Blueprint](https://github.com/hamza-roujdami/azure-apim-blueprint)**. It creates a separate APIM with made-up REST APIs, MCP servers, AI models and agents, and uses the same two policies as Part 1. It also shows how applications and agents connect securely. You don't need it to use Part 1.
-
-### What we tested
-
-Tested in December 2026 on a **classic Developer** instance, with made-up APIs, a Foundry model (`gpt-4.1-mini`) and two MCP servers. **Not tested on the v2 tiers**, which [count calls differently](https://learn.microsoft.com/azure/api-management/api-management-sample-flexible-throttling), so test again there.
-
-| Type | Test | Limit | Sent | Allowed |
-|---|---|---|---|---|
-| REST | API that isn't listed (default) | 20 | 40 | 20 |
-| REST | Same API, another caller | 20 | 40 | 20 |
-| REST | Same API, a caller with an Entra token | 20 | 40 | 20 |
-| REST | Operation with its own limit | 60 | 90 | 60 |
-| REST | API limit shared by two operations | 30 | 50 | 30 |
-| REST | Higher limit, ID typed in different case | 100 | 130 | 100 |
-| REST | Exempt operation | none | 150 | 150 |
-| REST | Calls without a subscription | 20 | 40 | 20 |
-| REST | API without `<base />` (known gap) | not applied | 40 | 40 |
-| MCP | External MCP server with its own limit | 10 | 14 | 10 |
-| MCP | MCP server built from a REST API (default) | 20 | 25 | 20 |
-| AI | Model with its own token limit | 2,000 tokens | until blocked | 2,274 tokens |
-| AI | Model with the default token limit | 5,000 tokens | until blocked | 5,688 tokens |
-
-For the REST and MCP tests where the limits applied, `what-if.kql` estimated the number of blocked calls exactly, or within one call. The tests send short bursts. Real traffic is less regular, so expect differences.
-
----
-
-## Microsoft documentation
-
-- [rate-limit-by-key policy](https://learn.microsoft.com/azure/api-management/rate-limit-by-key-policy)
-- [llm-token-limit policy](https://learn.microsoft.com/azure/api-management/llm-token-limit-policy)
-- [MCP servers in APIM](https://learn.microsoft.com/azure/api-management/mcp-server-overview)
-- [Policy fragments](https://learn.microsoft.com/azure/api-management/policy-fragments)
-- [Request throttling in APIM](https://learn.microsoft.com/azure/api-management/api-management-sample-flexible-throttling)
-
-## License
-
-[MIT](LICENSE)
+[MIT license](LICENSE)
