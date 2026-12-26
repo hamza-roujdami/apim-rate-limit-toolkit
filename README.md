@@ -59,7 +59,9 @@ Put your default limit and your exceptions in [`what-if.kql`](queries/what-if.kq
    <include-fragment fragment-id="rate-limits" />
    ```
 
-The limit of the operation is used first, then the limit of the API, then the default. **To undo it,** remove the line and save.
+The limit of the operation is used first, then the limit of the API, then the default. The operations of an API share its limit, and an API that you haven't listed gets the default for all its operations together.
+
+**To undo it,** remove the line and save.
 
 ## Step 4: Watch
 
