@@ -1,10 +1,43 @@
-# APIM Rate Limit Toolkit
+# Azure APIM Rate Limit Toolkit
 
 > Community project. Not an official Microsoft product. Always test outside production first.
 
 **Set rate limits in Azure API Management (APIM) without blocking real applications by mistake.**
 
 A rate limit protects your backends from too many calls: a busy app, a script with a bug, or an AI agent stuck in a loop. If the limit is too low, it blocks the applications you want to protect. This toolkit helps you choose the right numbers from your own logs, for **REST APIs, MCP servers and AI models**.
+
+## How rate limiting works
+
+A rate limit is the number of calls a caller can make per minute. APIM checks it before the call reaches your backend:
+
+```
+  CALLERS                      APIM                       BACKENDS
+
+  Apps       ──┐     ┌──────────────────────┐       ┌──►  REST APIs
+  AI agents  ──┼──►  │ Too many calls from  │  No   │
+  Scripts    ──┘     │ this caller?         │ ──────┼──►  MCP servers
+                     └──────────┬───────────┘       │
+                                │ Yes               └──►  AI models
+                                ▼
+                     429 Too Many Requests
+                     The backend isn't called
+```
+
+A caller is an APIM subscription, ideally one per app. Each caller has its own counter, so one busy app doesn't use up the limit of the others.
+
+What you limit depends on the backend:
+
+| Backend | What to limit | APIM policy |
+|---|---|---|
+| **REST APIs** | Calls | `rate-limit-by-key` |
+| **MCP servers** | Calls: every message counts, not only tool calls | `rate-limit-by-key` |
+| **AI models** | Calls **and tokens**, because one call can use 50 tokens or 50,000 | `rate-limit-by-key` and `llm-token-limit` |
+
+The hard part is choosing the number: too low blocks real applications, too high protects nothing.
+
+## What this toolkit does
+
+It helps you find that number and apply it, in four steps:
 
 | Step | Question | File |
 |---|---|---|
@@ -96,7 +129,7 @@ The same four steps apply. In the limits list, use the **API ID** of the MCP ser
 
 ## AI models
 
-Limit the calls as above. Then add a token limit, because one call can use 50 tokens or 50,000.
+Limit the calls as above. Then add a token limit:
 
 1. [Turn on token logs](docs/details.md#turn-on-token-logs), and wait for a few days of normal traffic.
 2. Run [`what-if-tokens.kql`](queries/what-if-tokens.kql) with your token limits, **before** you apply them.
