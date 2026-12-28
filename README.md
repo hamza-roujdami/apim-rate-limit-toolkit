@@ -1,4 +1,4 @@
-# Azure APIM Rate Limit Toolkit
+# Rate Limit Toolkit for Azure API Management
 
 > Community project. Not an official Microsoft product. Always test outside production first.
 
